@@ -44,6 +44,10 @@ class Friend(name: String)
 
 class Settings(volume: Float, showFps: Bool = false, friends: Friend[] = [])
 
+class Holder<T>(item: T)
+
+class Pair(one: Holder<Friend>, many: Holder<Friend[]>)
+
 func double(n: Int) -> Int { n * 2 }
 ";
 
@@ -292,6 +296,29 @@ fn a_field_tag_follows_its_fields_type() {
     assert_eq!(page.title, "Home");
     assert_eq!(page.header, Some(text("Hi")));
     assert_eq!(page.footer, Some(vec![El::Button { label: "b".into() }]));
+}
+
+#[test]
+fn a_field_tag_for_a_generic_field_follows_its_type_argument() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Holder<T> {
+        item: T,
+    }
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Pair {
+        one: Holder<Friend>,
+        many: Holder<Vec<Friend>>,
+    }
+    let pair: Pair = same(
+        "<Pair>
+          <one><Holder><item><Friend name=\"a\"/></item></Holder></one>
+          <many><Holder><item><Friend name=\"b\"/></item></Holder></many>
+        </Pair>",
+        "Pair(one = Holder(item = Friend(name = \"a\")), many = Holder(item = [Friend(name = \"b\")]))",
+        "ui.Pair",
+    );
+    assert_eq!(pair.one.item, Friend { name: "a".into() });
+    assert_eq!(pair.many.item, [Friend { name: "b".into() }]);
 }
 
 #[test]

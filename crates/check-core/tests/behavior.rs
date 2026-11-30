@@ -79,6 +79,13 @@ fn a_line_break_ends_a_statement() {
 }
 
 #[test]
+fn else_on_the_line_after_its_brace_is_a_style_warning_and_still_runs() {
+    let src = "let n = 1\nif n == 2 {\n  print(\"a\")\n}\nelse {\n  print(\"b\")\n}";
+    assert_eq!(output(src), "b");
+    assert_eq!(warnings(src), ["else_on_new_line"]);
+}
+
+#[test]
 fn interpolation_holds_any_expression_including_strings() {
     assert_eq!(
         output("let xs = [\"a\", \"b\"]\nprint(\"{xs.join(\", \")}!\")"),
@@ -361,6 +368,36 @@ fn first_error(src: &str) -> String {
         .into_iter()
         .next()
         .unwrap_or_default()
+}
+
+fn first_error_detail(src: &str) -> Option<String> {
+    let report = run_source(
+        "test.check",
+        src,
+        &mut Cursor::new(Vec::new()),
+        &mut Vec::new(),
+    );
+    (report.diagnostics.into_iter())
+        .find(|d| d.severity == Severity::Error)
+        .expect("an error")
+        .detail
+}
+
+#[test]
+fn a_call_missing_arguments_names_them() {
+    assert_eq!(
+        first_error_detail("class Size(width: Int, height: Int, depth = 1)\nprint(Size().depth)")
+            .as_deref(),
+        Some("width, height")
+    );
+    assert_eq!(
+        first_error_detail("func f(a: Int, b: Int) -> Int { a + b }\nprint(f(1))").as_deref(),
+        Some("b")
+    );
+    assert_eq!(
+        first_error_detail("func f(a: Int) -> Int { a }\nprint(f(1, 2))"),
+        None
+    );
 }
 
 /// The first error's fix, as the texts it inserts.
@@ -807,6 +844,10 @@ fn a_class_header_takes_private_let_fields_and_keyword_names() {
     assert_eq!(
         first_error("class P(private shared x: Int = 1)"),
         "unexpected_token"
+    );
+    assert_eq!(
+        output("class Bag(a: Int, private ...rest: List<Int> = [])\nprint(Bag(1).a)"),
+        "1"
     );
 }
 

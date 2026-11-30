@@ -1492,10 +1492,15 @@ impl<'a> Parser<'a> {
     /// `private` in front of a field's name.
     fn field_modifiers(&mut self, header: bool) -> PResult<(bool, bool)> {
         let modifies = matches!(self.peek_at(1), Tok::Kw("let" | "var"));
+        let name_at = if *self.peek_at(1) == Tok::Sym("...") {
+            2
+        } else {
+            1
+        };
         let before_name = header
-            && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Kw(_))
+            && matches!(self.peek_at(name_at), Tok::Ident(_) | Tok::Kw(_))
             && matches!(
-                self.peek_at(2),
+                self.peek_at(name_at + 1),
                 Tok::Sym(":" | "=" | "," | ")") | Tok::Newline
             );
         let is_private = (modifies || before_name) && self.is_soft("private");
@@ -2100,7 +2105,7 @@ impl<'a> Parser<'a> {
                     text: " ".to_string(),
                 }];
                 self.diags
-                    .push(Diagnostic::error(Code::else_on_new_line, span).with_fix(fix));
+                    .push(Diagnostic::warning(Code::else_on_new_line, span).with_fix(fix));
                 self.pos += ahead;
             }
         }
