@@ -165,6 +165,24 @@ fn unknown_names_and_variants_are_errors() {
 }
 
 #[test]
+fn a_missing_field_is_named() {
+    let first_line = |error: String| error.lines().next().unwrap_or("").to_string();
+    let error = check_error("{\"name\": \"M\"}", "wrong_arguments");
+    assert!(first_line(error.clone()).ends_with(": spawn"), "{error}");
+    assert!(error.contains("--> place.json\n"), "{error}");
+    let error = check_error("{\"name\": \"M\", \"spawn\": {}}", "wrong_arguments");
+    assert!(first_line(error.clone()).ends_with(": center"), "{error}");
+    assert!(error.contains("--> place.json: spawn\n"), "{error}");
+    match read("place.con", "name = \"M\"") {
+        Err(e @ Error::Check { .. }) => {
+            let error = e.to_string();
+            assert!(first_line(error.clone()).ends_with(": spawn"), "{error}");
+        }
+        other => panic!("expected a check error, got {other:?}"),
+    }
+}
+
+#[test]
 fn null_and_big_numbers_dont_fit_an_int_field() {
     field_error(", \"count\": null", "unhandled_maybe");
     field_error(", \"count\": 9999999999999999999", "type_mismatch");

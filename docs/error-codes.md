@@ -13,7 +13,6 @@
 - `mismatched_closing_tag` a closing tag whose name isn't the tag it closes (`<Panel></Button>`)
 - `mixed_text_and_children` a markup element holding both text and child elements
 - `trailing_separator` a `,` or `;` at a line end or before `]`, `)` or `}`
-- `else_on_new_line` `else` on the line after `}`
 - `foreign_operator` an operator from another language (`%`, `&&`, `||`, `!`)
 - `assignment_in_condition` `=` in a condition
 - `arrow_without_braces` a function with `->` and no braces
@@ -149,6 +148,7 @@
 - `const_cycle` a `.conx` value that reaches itself through a function call while it's being built
 
 ## Warnings
+- `else_on_new_line` `else` on the line after `}`
 - `unused_var` a `var` that's never reassigned
 - `changed_copy` changing a `var` copied from a field, index or map lookup, where the change is never read (quick fix for a plain path: `ref` in place of `var`)
 - `shared_wraps_shared_class` `Shared` of a `shared class`, which is already shared

@@ -583,6 +583,21 @@ impl Checker<'_> {
         Ty::Named(name.to_string(), args)
     }
 
+    fn expected_without_maybe(&self, expected: Option<&Ty>) -> Option<Ty> {
+        expected.map(|e| match self.subst.shallow(e) {
+            Ty::Maybe(inner) => self.subst.shallow(&inner),
+            e => e,
+        })
+    }
+
+    fn take_type_args_from_expected(&mut self, ty: &Ty, name: &str, expected: Option<&Ty>) {
+        if let Some(e @ Ty::Named(n, _)) = &self.expected_without_maybe(expected)
+            && n == name
+        {
+            self.subst.unify(ty, e);
+        }
+    }
+
     /// What each of type `name`'s parameters stands for in `args`.
     fn args_map(&self, name: &str, args: &[Ty]) -> HashMap<String, Ty> {
         let params = self.generics.get(name).cloned().unwrap_or_default();
@@ -2402,7 +2417,14 @@ impl Checker<'_> {
     }
 
     /// The constructor takes every field but the private ones.
-    fn construct(&mut self, id: NodeId, class: &str, args: &[Arg], span: Span) -> Ty {
+    fn construct(
+        &mut self,
+        id: NodeId,
+        class: &str,
+        args: &[Arg],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Ty {
         for a in args {
             if let Some(name) = &a.name
                 && self.field(class, &[], name).is_some_and(|f| f.private)
@@ -2412,6 +2434,7 @@ impl Checker<'_> {
         }
         let ty = self.fresh_type(class);
         self.require_type_bounds(&ty, span);
+        self.take_type_args_from_expected(&ty, class, expected);
         let map = self.args_map(class, &Self::type_args(&ty));
         let c = self.class(class).expect("class");
         let params: Vec<ParamSig> = c
@@ -3034,15 +3057,7 @@ impl Checker<'_> {
     ) -> Ty {
         let ty = self.fresh_type(enum_name);
         self.require_type_bounds(&ty, span);
-        let expected = expected.map(|e| match self.subst.shallow(e) {
-            Ty::Maybe(inner) => self.subst.shallow(&inner),
-            e => e,
-        });
-        if let Some(e @ Ty::Named(n, _)) = &expected
-            && n == enum_name
-        {
-            self.subst.unify(&ty, e);
-        }
+        self.take_type_args_from_expected(&ty, enum_name, expected);
         let params = self
             .variant_fields(enum_name, &Self::type_args(&ty), name)
             .unwrap_or_default();
@@ -3058,14 +3073,11 @@ impl Checker<'_> {
         if let Some(ExprKind::Spread(inner)) = args.first().map(|a| &a.value.kind) {
             return self.record_copy(inner, &args[1..]);
         }
-        let expected = expected.map(|e| match self.subst.shallow(e) {
-            Ty::Maybe(inner) => self.subst.shallow(&inner),
-            e => e,
-        });
+        let expected = self.expected_without_maybe(expected);
         if let Some(Ty::Named(class, _)) = &expected
             && self.class(class).is_some()
         {
-            return self.construct(expr.id, class, args, expr.span);
+            return self.construct(expr.id, class, args, expr.span, expected.as_ref());
         }
         if self.json
             && let Some(Ty::Named(enum_name, _)) = &expected
@@ -3981,7 +3993,7 @@ impl Checker<'_> {
                 _ => {}
             }
             if let Some(TypeDef::Class(_)) = self.types.get(name) {
-                return self.construct(id, name, args, span);
+                return self.construct(id, name, args, span, expected);
             }
             if let Some(e) = self.expected_variant(expected, name) {
                 return self.variant_call(id, &e, name, args, span, expected);
@@ -4163,13 +4175,20 @@ impl Checker<'_> {
                 }
             }
         }
-        for (i, p) in params.iter().enumerate() {
-            if !filled[i] && !p.has_default && !p.is_rest {
-                ok = false;
+        let missing: Vec<&ParamSig> = (params.iter().zip(&filled))
+            .filter(|(p, filled)| !**filled && !p.has_default && !p.is_rest)
+            .map(|(p, _)| p)
+            .collect();
+        if !ok || !missing.is_empty() {
+            let mut d = Diagnostic::error(Code::wrong_arguments, span);
+            let missing_names: Vec<&str> = (missing.iter())
+                .map(|p| p.name.as_str())
+                .filter(|name| !name.is_empty())
+                .collect();
+            if !missing_names.is_empty() {
+                d.detail = Some(missing_names.join(", "));
             }
-        }
-        if !ok {
-            self.error(Code::wrong_arguments, span);
+            self.diags.push(d);
         }
     }
 
