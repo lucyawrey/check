@@ -944,16 +944,34 @@ impl<'a> Lowerer<'a> {
             }
         }
         let mut prelude = Vec::new();
-        let mut early: Vec<Option<Expr>> = vec![None; params.len()];
+        let mut early: Vec<Option<Arg>> = vec![None; params.len()];
         if order.windows(2).any(|w| w[0] > w[1]) {
             for i in order {
                 let value = given[i].expect("a given argument");
                 if self.info.ref_args.contains_key(&value.id) {
+                    let mut place = self.place(value)?;
+                    for (step, _) in &mut place.steps {
+                        if let Step::Index(index) = step {
+                            let at = self.local(Ty::Int);
+                            let read = expr(Ty::Int, index.span, ExprKind::Local(at));
+                            let index = std::mem::replace(index, read);
+                            prelude.push(expr(
+                                Ty::Void,
+                                index.span,
+                                ExprKind::Let(at, Box::new(index)),
+                            ));
+                        }
+                    }
+                    early[i] = Some(Arg::Ref(place));
                     continue;
                 }
                 let value = self.expr(value)?;
                 let at = self.local(value.ty.clone());
-                early[i] = Some(expr(value.ty.clone(), value.span, ExprKind::Local(at)));
+                early[i] = Some(Arg::Value(expr(
+                    value.ty.clone(),
+                    value.span,
+                    ExprKind::Local(at),
+                )));
                 prelude.push(expr(
                     Ty::Void,
                     value.span,
@@ -964,7 +982,7 @@ impl<'a> Lowerer<'a> {
         let mut lowered = Vec::new();
         for ((param, value), early) in params.iter().zip(given).zip(early) {
             lowered.push(match (value, early) {
-                (_, Some(early)) => Arg::Value(early),
+                (_, Some(early)) => early,
                 (Some(value), None) if self.info.ref_args.contains_key(&value.id) => {
                     Arg::Ref(self.place(value)?)
                 }

@@ -1006,14 +1006,18 @@ impl Gen<'_> {
             ExprKind::OrPanic(x, reason) => {
                 self.expr(x)?;
                 let t = self.set_temp(&x.ty);
+                self.expr(reason)?;
+                let r = self.set_temp(&reason.ty);
                 self.f().local_get(t).i32_eqz().if_(BlockType::Empty);
                 self.f().i32_const(Panic::OrPanicOnNone as i32);
                 self.at(e.span);
-                self.expr(reason)?;
+                self.f().local_get(r);
                 self.call_rt("check_panic");
-                self.f().unreachable().end().local_get(t);
+                self.f().unreachable().end();
+                self.release_local(r, &reason.ty);
+                self.f().local_get(t);
                 self.unwrap(elem(&x.ty));
-                self.free.push(t);
+                self.free.extend([t, r]);
             }
             ExprKind::Record(fields) => {
                 let r = self.temp(ValType::I32);
@@ -1097,6 +1101,7 @@ impl Gen<'_> {
                 let target = self.walk(place, &indices);
                 self.f().local_get(v);
                 self.store_slot(target, place.ty());
+                self.free_slot(target);
                 self.free.push(v);
                 self.free.extend(indices);
             }
@@ -1126,10 +1131,14 @@ impl Gen<'_> {
                 Arg::Ref(place) => {
                     let target = self.walk(place, &temps);
                     self.load_slot(target, place.ty());
-                    if is_ptr(place.ty()) {
+                    if let Root::Global(_) = place.root {
+                        // The callee can read the global, so it stays in place and the callee gets a shared copy.
+                        self.retain(place.ty());
+                    } else if is_ptr(place.ty()) {
                         self.f().i32_const(0);
                         self.store_raw_from_stack(target, place.ty());
                     }
+                    self.free_slot(target);
                     written.push((place, temps));
                 }
             }
@@ -1145,6 +1154,7 @@ impl Gen<'_> {
             let target = self.walk(place, &indices);
             self.f().local_get(t);
             self.store_slot(target, place.ty());
+            self.free_slot(target);
             self.free.push(t);
             self.free.extend(indices);
         }
@@ -1175,6 +1185,7 @@ impl Gen<'_> {
             let c = self.temp(ValType::I32);
             self.f().local_tee(c);
             self.store_raw_from_stack(target, &container);
+            self.free_slot(target);
             target = match step {
                 Step::Field(i) => Slot::Mem(c, field_offset(*i)),
                 Step::Index(index) => {
@@ -1186,12 +1197,19 @@ impl Gen<'_> {
                     let a = self.temp(ValType::I32);
                     self.item_addr(c, i, ty);
                     self.f().local_set(a);
+                    self.free.push(c);
                     Slot::Mem(a, LIST_HEADER)
                 }
             };
             container = ty.clone();
         }
         target
+    }
+
+    fn free_slot(&mut self, target: Slot) {
+        if let Slot::Mem(a, _) = target {
+            self.free.push(a);
+        }
     }
 
     fn load_slot(&mut self, target: Slot, ty: &Ty) {
@@ -1301,6 +1319,7 @@ impl Gen<'_> {
                 )?;
             }
         }
+        self.free_slot(target);
         self.free.extend([l, i]);
         self.free.extend(values);
         self.free.extend(indices);

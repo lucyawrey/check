@@ -461,6 +461,55 @@ let b = a
 print(a == b)
 print([0.0 / 0.0] == [0.0 / 0.0])
 class P(x: Int, y: Int)
-print(P(y = v(), x = i()))"#,
+print(P(y = v(), x = i()))
+func g(b: Int, ref a: Int) { a += b }
+var ns = [0, 0]
+g(a = ns[i()], b = v())
+print(ns)
+func why() -> String? {
+  print("why")
+  "why"
+}
+print(Some(3).orPanic(why()))"#,
+    );
+}
+
+#[test]
+fn a_global_lent_by_ref_stays_readable_during_the_call() {
+    same(
+        r#"var xs = [1]
+func f(ref a: Int[]) {
+  a.push(2)
+  print(xs)
+}
+f(xs)
+print(xs)
+class Counter {
+  var n = 0
+  var name = "hi"
+  func bump() {
+    this.n += 1
+    print(c.name)
+  }
+}
+var c = Counter()
+c.bump()
+print(c)
+class Board(var tasks: String[][])
+var board = Board([["a"]])
+func add(ref list: String[]) {
+  list.push("b")
+  print(board)
+}
+add(board.tasks[0])
+print(board)"#,
+    );
+}
+
+#[test]
+fn memory_stays_bounded_while_lending_globals_by_ref() {
+    stays_bounded(
+        "var xs = [\"a\"]\nfunc f(ref a: String[]) { a[0] = \"b {a.length()}\" }\nfunc g(ref a: String[]) { }\n\
+         for i in 0..100000 {\n  f(xs)\n  g(xs)\n}\nprint(xs)",
     );
 }
