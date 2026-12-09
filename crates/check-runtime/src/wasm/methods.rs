@@ -8,11 +8,11 @@ unsafe extern "C" {
 }
 
 impl Str {
-    fn text<'a>(self) -> &'a str {
+    pub(super) fn text<'a>(self) -> &'a str {
         std::str::from_utf8(self.bytes()).expect("strings are UTF-8")
     }
 
-    fn new(text: &str) -> Str {
+    pub(super) fn new(text: &str) -> Str {
         Str::from_parts(&[text.as_bytes()])
     }
 }

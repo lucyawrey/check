@@ -174,29 +174,6 @@ fn memory_stays_bounded_while_comparing_strings() {
 }
 
 #[test]
-fn dyn_and_optional_chaining_are_unsupported_for_now() {
-    for src in [
-        "print(Json.parse(\"1\"))",
-        "let n: Int? = Some(1)\nprint(n?.toFloat())",
-    ] {
-        let files = MemFiles(HashMap::from([("test.check".to_string(), src.to_string())]));
-        let report = run_program(
-            "test.check",
-            &files,
-            false,
-            std::io::empty(),
-            MemoryOutputPipe::new(1 << 20),
-        );
-        let codes: Vec<String> = report
-            .diagnostics
-            .iter()
-            .map(|d| d.code.to_string())
-            .collect();
-        assert_eq!(codes, ["wasm_unsupported"], "{src}");
-    }
-}
-
-#[test]
 fn generic_functions_run_the_same_at_each_type() {
     same(
         "func same<T>(x: T) -> T { x }\n\
@@ -695,4 +672,27 @@ fn consts_behave_the_same() {
          enum E {\n  A\n  const first = Game.max + 1\n}\nprint(\"{Game.half} {E.first} {Game.names}\")",
     );
     same("enum E {\n  A\n  const big = 9223372036854775807 + 1\n}\nprint(\"start\")");
+}
+
+#[test]
+fn json_data_and_dyn_behave_the_same() {
+    same(
+        "let d = Json.parse(r\"\"\"{\"n\": 1, \"x\": 1.5, \"items\": [1, null, \"a\", true], \"n\": 2, \"user\": {\"name\": \"Ana\"}}\"\"\").orPanic()\n\
+         print(d)\nprint(d.items?[2])\nprint(d.user?.name)\nprint(d.nobody?.name)\nprint(d.hasKey(\"x\"))\n\
+         print(Json.parse(r\"\"\"{\"a\": }\"\"\"))\nprint(Json.parse(\"null\"))\n\
+         print(Data.parse(\"kind = Kind.Game(maxPlayers = 8)\\nmixed = [1, \\\"a\\\", None]\"))\n\
+         enum Shape { Circle(radius: Float), Square }\nclass Item(name: String, size: (Int, Int), shape: Shape = Shape.Square, tag: String? = None)\n\
+         let item: Dyn = Item(\"a\", (1, 2), shape = Shape.Circle(2.0))\nprint(item)\nlet xs: Int?[] = [1, None]\n\
+         let l: Dyn = xs\nprint(l)\nlet first: Dyn? = xs[0]\nprint(first)\nlet m: Dyn = [\"k\" = Set([1])]\nprint(m)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_dyn() {
+    stays_bounded(
+        "var total = 0\nfor i in 0..5000 {\n  let d = Json.parse(\"[1, null, \\\"x{i}\\\"]\").orPanic()\n\
+           if d[2] != None { total += 1 }\n  let o = Data.parse(\"a = [1, None]\\nb = \\\"x{i}\\\"\").orPanic()\n\
+           if o.a?[0] != None { total += 1 }\n  let back: Dyn = [\"k\" = [i], \"j\" = [i]]\n\
+           if back.k != None { total += 1 }\n  let e = Data.parse(\"x = T(1)\")\n}\nprint(total)",
+    );
 }

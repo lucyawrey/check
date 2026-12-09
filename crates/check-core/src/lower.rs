@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{
     self, BinOp, ClassDecl, ExprKind as Ast, FuncDecl, NodeId, Param, PatternKind, Stmt, StrSeg,
 };
-use crate::checker::{EQ, Info, MAP, MAYBE, ORDERING, PRINTABLE, RESULT, Resolved, SET, SHARED};
+use crate::checker::{
+    DYN, EQ, Info, MAP, MAYBE, ORDERING, PRINTABLE, RESULT, Resolved, SET, SHARED,
+};
 use crate::diag::{Code, Diagnostic, Span};
 use crate::ir::{
     Arg, CELL, Class, Enum, Expr, ExprKind, Func, FuncId, GlobalId, ListOp, LocalId, Panic, Place,
@@ -48,6 +50,7 @@ struct Lowerer<'a> {
     consts: HashMap<String, &'a ast::Expr>,
     getters: HashMap<String, (FuncId, GlobalId)>,
     const_queue: Vec<String>,
+    unwrapped: HashMap<NodeId, Expr>,
 }
 
 pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program> {
@@ -112,6 +115,7 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         consts: HashMap::new(),
         getters: HashMap::new(),
         const_queue: Vec::new(),
+        unwrapped: HashMap::new(),
     };
     consts.sort_by(|a, b| a.0.cmp(&b.0));
     let order: Vec<String> = consts.iter().chain(&data).map(|(k, _)| k.clone()).collect();
@@ -327,6 +331,10 @@ fn entry_of(ty: &Ty) -> Option<Ty> {
 fn entries(e: Expr) -> Option<Expr> {
     let entry = entry_of(&e.ty)?;
     Some(retyped(e, Ty::List(Box::new(entry))))
+}
+
+fn is_dyn(ty: &Ty) -> bool {
+    matches!(ty, Ty::Named(n, _) if n == DYN)
 }
 
 fn list_elem(ty: &Ty) -> Option<&Ty> {
@@ -1056,6 +1064,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr(&mut self, e: &'a ast::Expr) -> Lowered<Expr> {
+        if let Some(unwrapped) = self.unwrapped.get(&e.id) {
+            return Ok(unwrapped.clone());
+        }
         let ty = self.ty(e.id);
         let ty = self.supported(&ty, e.span)?;
         let kind = self.kind(e, &ty)?;
@@ -1064,8 +1075,15 @@ impl<'a> Lowerer<'a> {
             lowered = self.unwrap_or_return(lowered, span)?;
         }
         if let Some(c) = self.info.coercions.get(&e.id) {
-            if c.maybe_to_float || c.to_dyn || c.list_to_record {
+            if c.maybe_to_float || c.list_to_record {
                 return unsupported(e.span);
+            }
+            if c.to_dyn {
+                let dyn_ty = Ty::Named(DYN.to_string(), Vec::new());
+                lowered = match lowered.ty {
+                    Ty::Maybe(_) => self.dyn_maybe(lowered, &dyn_ty)?,
+                    _ => self.dyn_value(lowered, &dyn_ty)?,
+                };
             }
             if c.to_float {
                 lowered = to_float(lowered);
@@ -1167,6 +1185,28 @@ impl<'a> Lowerer<'a> {
                     .map(|item| self.expr(item))
                     .collect::<Lowered<_>>()?,
             ),
+            Ast::Opt(access) => {
+                let (Ast::Field(base, _) | Ast::Method(base, ..) | Ast::Index(base, _)) =
+                    &access.kind
+                else {
+                    unreachable!("the parser wraps only a field, method or index access");
+                };
+                let value = self.expr(base)?;
+                let inner = elem_of_maybe(&value.ty);
+                let (bind, read) = self.subject(value);
+                let unwrap = expr(inner, e.span, ExprKind::Unwrap(Box::new(read.clone())));
+                self.unwrapped.insert(base.id, unwrap);
+                let got = self.expr(access);
+                self.unwrapped.remove(&base.id);
+                let mut got = got?;
+                if self.info.optional_wraps.contains(&e.id) {
+                    got = some(got);
+                }
+                let is_some = expr(Ty::Bool, e.span, ExprKind::IsSome(Box::new(read)));
+                let test = expr(Ty::Bool, e.span, ExprKind::Seq(vec![bind, is_some]));
+                let none = expr(ty.clone(), e.span, ExprKind::None);
+                ExprKind::If(Box::new(test), Box::new(got), Some(Box::new(none)))
+            }
             Ast::Record(args) => {
                 let names = match ty {
                     Ty::Record(names, _) => names,
@@ -1207,6 +1247,9 @@ impl<'a> Lowerer<'a> {
                     return Ok(ExprKind::Field(Box::new(base), 0));
                 }
                 let base = deref(base);
+                if is_dyn(&base.ty) {
+                    return Ok(self.dyn_get(base, str_expr(name, e.span), ty));
+                }
                 if let Ty::Named(iface, _) = &base.ty
                     && self.interfaces.contains(iface.as_str())
                 {
@@ -1222,6 +1265,10 @@ impl<'a> Lowerer<'a> {
             }
             Ast::Index(base, index) => {
                 let base = deref(self.expr(base)?);
+                if is_dyn(&base.ty) {
+                    let key = self.expr(index)?;
+                    return Ok(self.dyn_get(base, key, ty));
+                }
                 if list_elem(&base.ty).is_none() && !matches!(&base.ty, Ty::Named(n, _) if n == MAP)
                 {
                     return unsupported(e.span);
@@ -1858,13 +1905,285 @@ impl<'a> Lowerer<'a> {
         Ok((id, func))
     }
 
-    fn filled(&mut self, ty: &Ty, span: Span, fill: impl FnOnce(Place) -> Vec<Expr>) -> ExprKind {
+    fn dyn_maybe(&mut self, v: Expr, dyn_ty: &Ty) -> Lowered<Expr> {
+        let span = v.span;
+        let Ty::Maybe(inner) = v.ty.clone() else {
+            return Ok(some(self.dyn_value(v, dyn_ty)?));
+        };
+        let (bind, read) = self.subject(v);
+        let value = expr(*inner, span, ExprKind::Unwrap(Box::new(read.clone())));
+        let value = some(self.dyn_value(value, dyn_ty)?);
+        let is_some = expr(Ty::Bool, span, ExprKind::IsSome(Box::new(read)));
+        let test = expr(Ty::Bool, span, ExprKind::Seq(vec![bind, is_some]));
+        let none = expr(value.ty.clone(), span, ExprKind::None);
+        let kind = ExprKind::If(Box::new(test), Box::new(value), Some(Box::new(none)));
+        Ok(expr(Ty::maybe(dyn_ty.clone()), span, kind))
+    }
+
+    fn dyn_value(&mut self, v: Expr, dyn_ty: &Ty) -> Lowered<Expr> {
+        let span = v.span;
+        let wrap = |tag, v: Expr| expr(dyn_ty.clone(), span, ExprKind::Variant(tag, vec![v]));
+        let tag = match &v.ty {
+            Ty::Bool => 0,
+            Ty::Int => 1,
+            Ty::Float => 2,
+            Ty::Str => 3,
+            _ if is_dyn(&v.ty) => return Ok(v),
+            Ty::List(_) => return self.dyn_list(v, dyn_ty),
+            Ty::Named(n, _) if n == SET => return self.dyn_list(v, dyn_ty),
+            Ty::Named(n, args) if n == MAP => {
+                let key = args[0].clone();
+                let list = entries(v).expect("a map");
+                let entry = list_elem(&list.ty).expect("a list").clone();
+                let Ty::Record(_, kv) = &entry else {
+                    unreachable!("map entries are pairs");
+                };
+                let value_ty = kv[1].clone();
+                let var = self.local(entry.clone());
+                let read = || expr(entry.clone(), span, ExprKind::Local(var));
+                let k = expr(key, span, ExprKind::Field(Box::new(read()), 0));
+                let k = self.text(k)?;
+                let value = expr(value_ty, span, ExprKind::Field(Box::new(read()), 1));
+                let value = self.dyn_maybe(value, dyn_ty)?;
+                let (at, place, items) = self.collection(
+                    &Ty::Named(MAP.to_string(), vec![Ty::Str, value.ty.clone()]),
+                    span,
+                );
+                let put = ExprKind::ListOp(ListOp::Put, place, vec![k, value]);
+                let body = Box::new(expr(Ty::Void, span, put));
+                let each = ExprKind::ForList {
+                    var,
+                    list: Box::new(list),
+                    body,
+                };
+                let object =
+                    self.collection_done(at, items, vec![expr(Ty::Void, span, each)], span);
+                return Ok(wrap(5, object));
+            }
+            Ty::Record(names, fields) if names.is_empty() => {
+                let fields = fields.clone();
+                let (bind, read) = self.subject(v);
+                let mut items = Vec::new();
+                for (i, f) in fields.into_iter().enumerate() {
+                    let field = expr(f, span, ExprKind::Field(Box::new(read.clone()), i));
+                    items.push(self.dyn_maybe(field, dyn_ty)?);
+                }
+                let list = expr(
+                    Ty::List(Box::new(Ty::maybe(dyn_ty.clone()))),
+                    span,
+                    ExprKind::List(items),
+                );
+                return Ok(expr(
+                    dyn_ty.clone(),
+                    span,
+                    ExprKind::Seq(vec![bind, wrap(4, list)]),
+                ));
+            }
+            Ty::Record(names, fields) => {
+                let named: Vec<(String, Ty)> =
+                    names.iter().cloned().zip(fields.iter().cloned()).collect();
+                let (bind, read) = self.subject(v);
+                let object = self.dyn_object(&read, named, None, dyn_ty)?;
+                return Ok(expr(
+                    dyn_ty.clone(),
+                    span,
+                    ExprKind::Seq(vec![bind, object]),
+                ));
+            }
+            Ty::Named(name, _) if self.enums.contains_key(name) => {
+                let e = &self.enums[name];
+                let variants: Vec<(String, Vec<String>)> = (e.variants.iter())
+                    .map(|v| {
+                        (
+                            v.name.clone(),
+                            v.fields.iter().map(|(n, _)| n.clone()).collect(),
+                        )
+                    })
+                    .collect();
+                let ty = v.ty.clone();
+                let (bind, read) = self.subject(v);
+                let mut chain = expr(dyn_ty.clone(), span, ExprKind::Unreachable);
+                for (tag, (vname, names)) in variants.into_iter().enumerate().rev() {
+                    let built = match names.is_empty() {
+                        true => wrap(3, str_expr(&vname, span)),
+                        false => {
+                            let field_tys = self.variant_fields(&ty, tag);
+                            let mut named = Vec::new();
+                            for (i, (n, f)) in names.iter().zip(field_tys).enumerate() {
+                                let key = if n.is_empty() {
+                                    i.to_string()
+                                } else {
+                                    n.clone()
+                                };
+                                named.push((key, f));
+                            }
+                            let variant = (tag, vname);
+                            self.dyn_object(&read, named, Some(variant), dyn_ty)?
+                        }
+                    };
+                    let is = expr(
+                        Ty::Bool,
+                        span,
+                        ExprKind::IsVariant(Box::new(read.clone()), tag),
+                    );
+                    chain = expr(
+                        dyn_ty.clone(),
+                        span,
+                        ExprKind::If(Box::new(is), Box::new(built), Some(Box::new(chain))),
+                    );
+                }
+                return Ok(expr(dyn_ty.clone(), span, ExprKind::Seq(vec![bind, chain])));
+            }
+            Ty::Named(name, args) if self.classes.contains_key(name) => {
+                let class = &self.classes[name];
+                let map = type_map(&class.params, args);
+                let named: Vec<(String, Ty)> = (class.fields.iter())
+                    .map(|(n, f)| (n.clone(), f.substitute(&map)))
+                    .collect();
+                let (bind, read) = self.subject(v);
+                let object = self.dyn_object(&read, named, None, dyn_ty)?;
+                return Ok(expr(
+                    dyn_ty.clone(),
+                    span,
+                    ExprKind::Seq(vec![bind, object]),
+                ));
+            }
+            _ => return unsupported(span),
+        };
+        Ok(wrap(tag, v))
+    }
+
+    fn dyn_list(&mut self, v: Expr, dyn_ty: &Ty) -> Lowered<Expr> {
+        let span = v.span;
+        let list = match entry_of(&v.ty) {
+            Some(_) => entries(v).expect("a map or set"),
+            None => v,
+        };
+        let elem = list_elem(&list.ty).expect("a list").clone();
+        let var = self.local(elem.clone());
+        let item = self.dyn_maybe(expr(elem, span, ExprKind::Local(var)), dyn_ty)?;
+        let (at, place, items) = self.collection(&Ty::List(Box::new(item.ty.clone())), span);
+        let push = ExprKind::ListOp(ListOp::Push, place, vec![item]);
+        let body = Box::new(expr(Ty::Void, span, push));
+        let each = ExprKind::ForList {
+            var,
+            list: Box::new(list),
+            body,
+        };
+        let list = self.collection_done(at, items, vec![expr(Ty::Void, span, each)], span);
+        Ok(expr(dyn_ty.clone(), span, ExprKind::Variant(4, vec![list])))
+    }
+
+    fn dyn_object(
+        &mut self,
+        read: &Expr,
+        fields: Vec<(String, Ty)>,
+        variant: Option<(usize, String)>,
+        dyn_ty: &Ty,
+    ) -> Lowered<Expr> {
+        let span = read.span;
+        let map = Ty::Named(MAP.to_string(), vec![Ty::Str, Ty::maybe(dyn_ty.clone())]);
+        let (at, place, items) = self.collection(&map, span);
+        let mut puts = Vec::new();
+        if let Some((_, name)) = &variant {
+            let tag = expr(
+                dyn_ty.clone(),
+                span,
+                ExprKind::Variant(3, vec![str_expr(name, span)]),
+            );
+            let args = vec![str_expr("type", span), some(tag)];
+            puts.push(expr(
+                Ty::Void,
+                span,
+                ExprKind::ListOp(ListOp::Put, place.clone(), args),
+            ));
+        }
+        for (i, (name, ty)) in fields.into_iter().enumerate() {
+            let kind = match &variant {
+                Some((tag, _)) => ExprKind::VariantField(Box::new(read.clone()), *tag, i),
+                None => ExprKind::Field(Box::new(read.clone()), i),
+            };
+            let field = uncell(expr(ty, span, kind));
+            let maybe = matches!(field.ty, Ty::Maybe(_));
+            let value = self.dyn_maybe(field, dyn_ty)?;
+            let (bind, value) = self.subject(value);
+            let args = vec![str_expr(&name, span), value.clone()];
+            let put = expr(
+                Ty::Void,
+                span,
+                ExprKind::ListOp(ListOp::Put, place.clone(), args),
+            );
+            let put = match maybe {
+                true => {
+                    let is_some = expr(Ty::Bool, span, ExprKind::IsSome(Box::new(value)));
+                    expr(
+                        Ty::Void,
+                        span,
+                        ExprKind::If(Box::new(is_some), Box::new(put), None),
+                    )
+                }
+                false => put,
+            };
+            puts.push(expr(Ty::Void, span, ExprKind::Seq(vec![bind, put])));
+        }
+        let object = self.collection_done(at, items, puts, span);
+        Ok(expr(
+            dyn_ty.clone(),
+            span,
+            ExprKind::Variant(5, vec![object]),
+        ))
+    }
+
+    fn collection(&mut self, ty: &Ty, span: Span) -> (LocalId, Place, Vec<Expr>) {
         let at = self.local(ty.clone());
         let empty = expr(ty.clone(), span, ExprKind::Empty);
-        let mut items = vec![expr(Ty::Void, span, ExprKind::Let(at, Box::new(empty)))];
-        items.extend(fill(self.root_place(Root::Local(at))));
+        let items = vec![expr(Ty::Void, span, ExprKind::Let(at, Box::new(empty)))];
+        (at, self.root_place(Root::Local(at)), items)
+    }
+
+    fn collection_done(
+        &self,
+        at: LocalId,
+        mut items: Vec<Expr>,
+        fill: Vec<Expr>,
+        span: Span,
+    ) -> Expr {
+        let ty = self.locals[at].clone();
+        items.extend(fill);
         items.push(expr(ty.clone(), span, ExprKind::Local(at)));
-        ExprKind::Seq(items)
+        expr(ty, span, ExprKind::Seq(items))
+    }
+
+    fn dyn_get(&mut self, d: Expr, key: Expr, ty: &Ty) -> ExprKind {
+        let span = d.span;
+        let (tag, container) = match key.ty {
+            Ty::Int => (4, Ty::List(Box::new(ty.clone()))),
+            _ => (5, Ty::Named(MAP.to_string(), vec![Ty::Str, ty.clone()])),
+        };
+        let (bind, read) = self.subject(d);
+        let field = ExprKind::VariantField(Box::new(read.clone()), tag, 0);
+        let container = expr(container, span, field);
+        let found = Ty::maybe(ty.clone());
+        let found = expr(
+            found,
+            span,
+            ExprKind::Index(Box::new(container), Box::new(key)),
+        );
+        let (found_bind, found) = self.subject(found);
+        let none = || expr(ty.clone(), span, ExprKind::None);
+        let is_some = expr(Ty::Bool, span, ExprKind::IsSome(Box::new(found.clone())));
+        let unwrap = expr(ty.clone(), span, ExprKind::Unwrap(Box::new(found)));
+        let flat = ExprKind::If(Box::new(is_some), Box::new(unwrap), Some(Box::new(none())));
+        let flat = vec![found_bind, expr(ty.clone(), span, flat)];
+        let flat = expr(ty.clone(), span, ExprKind::Seq(flat));
+        let is_tag = expr(Ty::Bool, span, ExprKind::IsVariant(Box::new(read), tag));
+        let test = expr(Ty::Bool, span, ExprKind::Seq(vec![bind, is_tag]));
+        ExprKind::If(Box::new(test), Box::new(flat), Some(Box::new(none())))
+    }
+
+    fn filled(&mut self, ty: &Ty, span: Span, fill: impl FnOnce(Place) -> Vec<Expr>) -> ExprKind {
+        let (at, place, items) = self.collection(ty, span);
+        self.collection_done(at, items, fill(place), span).kind
     }
 
     fn recv_value(&mut self, recv: &'a ast::Expr) -> Lowered<Expr> {

@@ -1,3 +1,4 @@
+pub mod dynamic;
 #[cfg(feature = "exports")]
 mod wasm;
 

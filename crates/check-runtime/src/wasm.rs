@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use crate::Panic;
 
+mod dynamic;
 mod index;
 mod methods;
 
