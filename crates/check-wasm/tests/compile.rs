@@ -687,3 +687,12 @@ fn memory_stays_bounded_with_maps_and_sets() {
            for (k, v) in m { total += v.length() }\n  if m == copy { total += 1 }\n}\nprint(total)",
     );
 }
+
+#[test]
+fn consts_behave_the_same() {
+    same(
+        "class Game {\n  const max = 10\n  const half = max div 2\n  const names = [\"a\", \"b\"]\n}\n\
+         enum E {\n  A\n  const first = Game.max + 1\n}\nprint(\"{Game.half} {E.first} {Game.names}\")",
+    );
+    same("enum E {\n  A\n  const big = 9223372036854775807 + 1\n}\nprint(\"start\")");
+}

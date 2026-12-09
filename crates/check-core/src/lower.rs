@@ -6,8 +6,8 @@ use crate::ast::{
 use crate::checker::{EQ, Info, MAP, MAYBE, ORDERING, PRINTABLE, RESULT, Resolved, SET, SHARED};
 use crate::diag::{Code, Diagnostic, Span};
 use crate::ir::{
-    Arg, CELL, Class, Enum, Expr, ExprKind, Func, FuncId, ListOp, LocalId, Panic, Place, Program,
-    Root, Step, Variant,
+    Arg, CELL, Class, Enum, Expr, ExprKind, Func, FuncId, GlobalId, ListOp, LocalId, Panic, Place,
+    Program, Root, Step, Variant,
 };
 use crate::types::{Show, Ty};
 
@@ -45,14 +45,18 @@ struct Lowerer<'a> {
     dispatchers: Vec<(FuncId, Ty, String, Vec<Ty>, Ty, usize)>,
     to_string: HashMap<String, FuncId>,
     printed: Vec<Ty>,
+    consts: HashMap<String, &'a ast::Expr>,
+    getters: HashMap<String, (FuncId, GlobalId)>,
+    const_queue: Vec<String>,
 }
 
 pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program> {
     let mut decls = HashMap::new();
     let mut class_decls = HashMap::new();
     let mut interfaces = HashSet::new();
+    let (mut consts, mut data) = (Vec::new(), Vec::new());
     for stmt in library.iter().chain(program) {
-        let members = match stmt {
+        let (owner, members) = match stmt {
             Stmt::Func(decl) => {
                 decls.insert(decl.name.as_str(), decl);
                 continue;
@@ -60,15 +64,23 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
             Stmt::Class(c) => {
                 class_decls.insert(c.name.as_str(), c);
                 decls.extend(c.init.iter().map(|d| (d.name.as_str(), d)));
-                &c.members
+                (&c.name, &c.members)
             }
-            Stmt::Implement(i) => &i.members,
+            Stmt::Enum(e) => (&e.name, &e.members),
+            Stmt::Implement(i) => (&i.target, &i.members),
             Stmt::Interface(i) => {
                 interfaces.insert(i.name.as_str());
-                &i.members
+                (&i.name, &i.members)
+            }
+            Stmt::Data(d) => {
+                data.push((d.name.clone(), &d.value));
+                continue;
             }
             _ => continue,
         };
+        for c in &members.consts {
+            consts.push((format!("{owner}.{}", c.name), &c.value));
+        }
         for decl in members.methods.iter().chain(&members.statics) {
             decls.insert(decl.name.as_str(), decl);
         }
@@ -97,8 +109,18 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         dispatchers: Vec::new(),
         to_string: HashMap::new(),
         printed: Vec::new(),
+        consts: HashMap::new(),
+        getters: HashMap::new(),
+        const_queue: Vec::new(),
     };
+    consts.sort_by(|a, b| a.0.cmp(&b.0));
+    let order: Vec<String> = consts.iter().chain(&data).map(|(k, _)| k.clone()).collect();
+    lowerer.consts = consts.into_iter().chain(data).collect();
     let mut body = Vec::new();
+    for key in &order {
+        let read = lowerer.const_read(key, Span::default())?;
+        body.push(expr(Ty::Void, Span::default(), ExprKind::Seq(vec![read])));
+    }
     for stmt in program {
         if !is_declaration(stmt) {
             body.push(lowerer.stmt(stmt)?);
@@ -120,6 +142,13 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         funcs.resize_with(lowerer.ids.len() + 1, || None);
         for (id, func) in lowerer.lambdas.drain(..) {
             funcs[id] = Some(func);
+        }
+        if let Some(key) = lowerer.const_queue.pop() {
+            lowerer.scopes = vec![globals.clone()];
+            let (id, func) = lowerer.const_getter(&key)?;
+            funcs.resize_with(lowerer.ids.len() + 1, || None);
+            funcs[id] = Some(func);
+            continue;
         }
         let Some(instance) = lowerer.pending.pop() else {
             if lowerer.finish_interfaces()? {
@@ -970,7 +999,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn place(&mut self, e: &'a ast::Expr) -> Lowered<Place> {
+        let is_const = matches!(self.info.resolved.get(&e.id), Some(Resolved::Const(_)));
         match &e.kind {
+            _ if is_const => self.temp_place(e),
             Ast::Name(name) => match self.lookup(name) {
                 Some(root) => Ok(uncell_place(self.root_place(root))),
                 None => unsupported(e.span),
@@ -1005,17 +1036,19 @@ impl<'a> Lowerer<'a> {
                 place.steps.push(step);
                 Ok(place)
             }
-            _ => {
-                let value = self.expr(e)?;
-                if !self.is_shared(&value.ty) {
-                    return unsupported(e.span);
-                }
-                let at = self.local(value.ty.clone());
-                let span = value.span;
-                (self.place_lets).push(expr(Ty::Void, span, ExprKind::Let(at, Box::new(value))));
-                Ok(self.root_place(Root::Local(at)))
-            }
+            _ => self.temp_place(e),
         }
+    }
+
+    fn temp_place(&mut self, e: &'a ast::Expr) -> Lowered<Place> {
+        let value = self.expr(e)?;
+        if !self.is_shared(&value.ty) {
+            return unsupported(e.span);
+        }
+        let at = self.local(value.ty.clone());
+        let span = value.span;
+        (self.place_lets).push(expr(Ty::Void, span, ExprKind::Let(at, Box::new(value))));
+        Ok(self.root_place(Root::Local(at)))
     }
 
     fn is_shared(&self, ty: &Ty) -> bool {
@@ -1088,6 +1121,14 @@ impl<'a> Lowerer<'a> {
                     ExprKind::Concat(parts)
                 }
             },
+            Ast::Name(_) | Ast::Field(..)
+                if matches!(self.info.resolved.get(&e.id), Some(Resolved::Const(_))) =>
+            {
+                let Some(Resolved::Const(key)) = self.info.resolved.get(&e.id) else {
+                    unreachable!("a const");
+                };
+                self.const_read(key, e.span)?.kind
+            }
             Ast::Name(name) => match self.lookup(name) {
                 Some(root) => uncell(self.read(root, e.span)).kind,
                 None if name == "None" && matches!(ty, Ty::Maybe(_)) => ExprKind::None,
@@ -1127,8 +1168,15 @@ impl<'a> Lowerer<'a> {
                     .collect::<Lowered<_>>()?,
             ),
             Ast::Record(args) => {
-                let Ty::Record(names, _) = ty else {
-                    return unsupported(e.span);
+                let names = match ty {
+                    Ty::Record(names, _) => names,
+                    Ty::Named(class, _)
+                        if self.class_decls.contains_key(class.as_str())
+                            && !args.iter().any(|a| matches!(a.value.kind, Ast::Spread(_))) =>
+                    {
+                        return self.construct(e, class, args);
+                    }
+                    _ => return unsupported(e.span),
                 };
                 let mut fields = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
@@ -1727,6 +1775,87 @@ impl<'a> Lowerer<'a> {
             );
         }
         Ok(ExprKind::Seq(vec![bind, test]))
+    }
+
+    fn const_read(&mut self, key: &str, span: Span) -> Lowered<Expr> {
+        let (id, value) = match self.getters.get(key) {
+            Some(&getter) => getter,
+            None => {
+                let Some(&decl) = self.consts.get(key) else {
+                    return unsupported(span);
+                };
+                let mut ty = self.info.types[&decl.id].clone();
+                if let Some(c) = self.info.coercions.get(&decl.id) {
+                    if c.to_float {
+                        ty = Ty::Float;
+                    }
+                    for _ in 0..c.wraps {
+                        ty = Ty::maybe(ty);
+                    }
+                }
+                let ty = self.supported(&ty, span)?;
+                let id = self.ids.len() + 1;
+                self.ids.insert(format!("const {key}"), id);
+                self.globals.extend([ty, Ty::Int]);
+                let getter = (id, self.globals.len() - 2);
+                self.getters.insert(key.to_string(), getter);
+                self.const_queue.push(key.to_string());
+                getter
+            }
+        };
+        let ty = self.globals[value].clone();
+        Ok(expr(ty, span, ExprKind::Call(id, Vec::new())))
+    }
+
+    fn const_getter(&mut self, key: &str) -> Lowered<(FuncId, Func)> {
+        let (id, value) = self.getters[key];
+        let (ty, state) = (self.globals[value].clone(), value + 1);
+        let decl = self.consts[key];
+        let span = decl.span;
+        (self.type_args, self.this, self.ret) = (HashMap::new(), None, ty.clone());
+        let computed = self.expr(decl)?;
+        let global = |g| expr(Ty::Int, span, ExprKind::Global(g));
+        let set = |g, value| expr(Ty::Void, span, ExprKind::SetGlobal(g, Box::new(value)));
+        let int = |n| expr(Ty::Int, span, ExprKind::Int(n));
+        let is = |n| expr(Ty::Bool, span, binary(BinOp::Eq, global(state), int(n)));
+        let read = expr(ty.clone(), span, ExprKind::Global(value));
+        let done = expr(
+            Ty::Never,
+            span,
+            ExprKind::Return(Some(Box::new(read.clone()))),
+        );
+        let none = expr(Ty::maybe(Ty::Str), span, ExprKind::None);
+        let cycle = expr(
+            Ty::Never,
+            span,
+            ExprKind::Panic(Panic::ConstCycle, Box::new(none)),
+        );
+        let body = vec![
+            expr(
+                Ty::Void,
+                span,
+                ExprKind::If(Box::new(is(2)), Box::new(done), None),
+            ),
+            expr(
+                Ty::Void,
+                span,
+                ExprKind::If(Box::new(is(1)), Box::new(cycle), None),
+            ),
+            set(state, int(1)),
+            set(value, computed),
+            set(state, int(2)),
+            read,
+        ];
+        let func = Func {
+            name: format!("const {key}"),
+            params: 0,
+            refs: Vec::new(),
+            locals: std::mem::take(&mut self.locals),
+            body: expr(ty.clone(), span, ExprKind::Block(body)),
+            ret: ty,
+            captures: None,
+        };
+        Ok((id, func))
     }
 
     fn filled(&mut self, ty: &Ty, span: Span, fill: impl FnOnce(Place) -> Vec<Expr>) -> ExprKind {

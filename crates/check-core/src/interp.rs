@@ -2257,6 +2257,7 @@ pub fn panic_code(p: check_runtime::Panic) -> Code {
         check_runtime::Panic::RoundOutOfRange => Code::round_out_of_range,
         check_runtime::Panic::OrPanicOnErr => Code::or_panic_on_err,
         check_runtime::Panic::MissingKey => Code::missing_key,
+        check_runtime::Panic::ConstCycle => Code::const_cycle,
     }
 }
 
