@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{
     self, BinOp, ClassDecl, ExprKind as Ast, FuncDecl, NodeId, Param, PatternKind, Stmt, StrSeg,
 };
-use crate::checker::{Info, PRINTABLE, Resolved};
+use crate::checker::{EQ, Info, PRINTABLE, Resolved, SHARED};
 use crate::diag::{Code, Diagnostic, Span};
 use crate::ir::{
-    Arg, Class, Expr, ExprKind, Func, FuncId, ListOp, LocalId, Place, Program, Root, Step,
+    Arg, CELL, Class, Expr, ExprKind, Func, FuncId, ListOp, LocalId, Place, Program, Root, Step,
 };
 use crate::types::{Show, Ty};
 
@@ -33,6 +33,7 @@ struct Lowerer<'a> {
     locals: Vec<Ty>,
     this: Option<LocalId>,
     in_main: bool,
+    place_lets: Vec<Expr>,
 }
 
 pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program> {
@@ -69,6 +70,7 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         locals: Vec::new(),
         this: None,
         in_main: true,
+        place_lets: Vec::new(),
     };
     let mut body = Vec::new();
     for stmt in program {
@@ -150,6 +152,67 @@ fn sequenced(prelude: Vec<Expr>, last: Expr) -> ExprKind {
     ExprKind::Block(items)
 }
 
+fn shared_inner(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Named(name, args) if name == SHARED => args.first(),
+        _ => None,
+    }
+}
+
+fn cell(ty: Ty) -> Ty {
+    Ty::Named(CELL.to_string(), vec![ty])
+}
+
+fn cell_inner(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Named(name, args) if name == CELL => args.first(),
+        _ => None,
+    }
+}
+
+fn uncell(e: Expr) -> Expr {
+    match cell_inner(&e.ty).cloned() {
+        Some(inner) => {
+            let span = e.span;
+            expr(inner, span, ExprKind::Field(Box::new(e), 0))
+        }
+        None => e,
+    }
+}
+
+fn uncell_place(mut place: Place) -> Place {
+    if let Some(inner) = cell_inner(place.ty()).cloned() {
+        place.steps.push((Step::Field(0), inner));
+    }
+    place
+}
+
+fn elem_of_box(ty: &Ty) -> Ty {
+    shared_inner(ty).cloned().expect("a Shared type")
+}
+
+fn retyped(mut e: Expr, ty: Ty) -> Expr {
+    e.ty = ty;
+    e
+}
+
+fn deref(e: Expr) -> Expr {
+    match shared_inner(&e.ty).cloned() {
+        Some(inner) => {
+            let span = e.span;
+            expr(inner, span, ExprKind::Field(Box::new(e), 0))
+        }
+        None => e,
+    }
+}
+
+fn deref_place(mut place: Place) -> Place {
+    if let Some(inner) = shared_inner(place.ty()).cloned() {
+        place.steps.push((Step::Field(0), inner));
+    }
+    place
+}
+
 fn list_elem(ty: &Ty) -> Option<&Ty> {
     match ty {
         Ty::List(elem) => Some(elem),
@@ -190,10 +253,14 @@ impl<'a> Lowerer<'a> {
         }
         let mut scope = HashMap::new();
         for (param, ty) in decl.params.iter().zip(&params) {
-            if param.is_rest || param.is_shared {
+            if param.is_rest {
                 return unsupported(param.span);
             }
             let ty = self.supported(ty, param.span)?;
+            let ty = match param.is_shared {
+                true => self.supported(&cell(ty), param.span)?,
+                false => ty,
+            };
             let local = self.local(ty);
             if param.is_ref {
                 refs.push(local);
@@ -244,16 +311,31 @@ impl<'a> Lowerer<'a> {
         if !seen.insert(Show(&Ty::Named(name.to_string(), args.to_vec())).to_string()) {
             return true;
         }
-        let (Some(decl), Some(shape)) = (self.class_decls.get(name), self.info.shapes.get(name))
+        if name == SHARED || name == CELL {
+            (self.classes)
+                .entry(name.to_string())
+                .or_insert_with(|| Class {
+                    params: vec!["T".to_string()],
+                    fields: vec![("value".to_string(), Ty::Param("T".to_string()))],
+                    shared: true,
+                    eq: false,
+                });
+            return true;
+        }
+        let (Some(&decl), Some(shape)) = (self.class_decls.get(name), self.info.shapes.get(name))
         else {
             return false;
         };
-        if decl.is_shared || shape.is_enum || decl.fields.iter().any(|f| f.is_shared) {
+        if shape.is_enum {
             return false;
         }
         let map = type_map(&shape.params, args);
         let fields: Vec<(String, Ty)> = (shape.variants[0].1.iter())
-            .map(|f| (f.name.clone(), f.ty.clone()))
+            .zip(&decl.fields)
+            .map(|(f, d)| match d.is_shared {
+                true => (f.name.clone(), cell(f.ty.clone())),
+                false => (f.name.clone(), f.ty.clone()),
+            })
             .collect();
         if !fields
             .iter()
@@ -266,6 +348,8 @@ impl<'a> Lowerer<'a> {
             .or_insert_with(|| Class {
                 params: shape.params.clone(),
                 fields,
+                shared: decl.is_shared,
+                eq: (self.info.implements.get(name)).is_some_and(|i| i.contains(EQ)),
             });
         true
     }
@@ -432,6 +516,20 @@ impl<'a> Lowerer<'a> {
                 };
                 Ok(expr(Ty::Void, *span, kind))
             }
+            Stmt::Let {
+                name,
+                span,
+                is_shared: true,
+                value: Some(value),
+                ..
+            } => {
+                let value = self.cell_value(value)?;
+                let kind = match self.declare(name, value.ty.clone()) {
+                    Root::Local(i) => ExprKind::Let(i, Box::new(value)),
+                    Root::Global(i) => ExprKind::SetGlobal(i, Box::new(value)),
+                };
+                Ok(expr(Ty::Void, *span, kind))
+            }
             Stmt::Assign {
                 target,
                 op,
@@ -485,7 +583,7 @@ impl<'a> Lowerer<'a> {
 
     fn hoisted_place(&mut self, e: &'a ast::Expr) -> Lowered<(Vec<Expr>, Place)> {
         let mut place = self.place(e)?;
-        let mut prelude = Vec::new();
+        let mut prelude = std::mem::take(&mut self.place_lets);
         for (step, _) in &mut place.steps {
             if let Step::Index(index) = step {
                 let at = self.local(Ty::Int);
@@ -504,7 +602,7 @@ impl<'a> Lowerer<'a> {
     fn place(&mut self, e: &'a ast::Expr) -> Lowered<Place> {
         match &e.kind {
             Ast::Name(name) => match self.lookup(name) {
-                Some(root) => Ok(self.root_place(root)),
+                Some(root) => Ok(uncell_place(self.root_place(root))),
                 None => unsupported(e.span),
             },
             Ast::This => match self.this {
@@ -513,14 +611,18 @@ impl<'a> Lowerer<'a> {
             },
             Ast::Field(base, name) => {
                 let mut place = self.place(base)?;
+                if shared_inner(place.ty()).is_some() && name == "value" {
+                    return Ok(deref_place(place));
+                }
+                place = deref_place(place);
                 let Some((i, ty)) = self.field_index(place.ty(), name) else {
                     return unsupported(e.span);
                 };
                 place.steps.push((Step::Field(i), ty));
-                Ok(place)
+                Ok(uncell_place(place))
             }
             Ast::Index(base, index) => {
-                let mut place = self.place(base)?;
+                let mut place = deref_place(self.place(base)?);
                 let Some(elem) = list_elem(place.ty()).cloned() else {
                     return unsupported(e.span);
                 };
@@ -529,8 +631,21 @@ impl<'a> Lowerer<'a> {
                 place.steps.push((Step::Index(index), elem));
                 Ok(place)
             }
-            _ => unsupported(e.span),
+            _ => {
+                let value = self.expr(e)?;
+                if !self.is_shared(&value.ty) {
+                    return unsupported(e.span);
+                }
+                let at = self.local(value.ty.clone());
+                let span = value.span;
+                (self.place_lets).push(expr(Ty::Void, span, ExprKind::Let(at, Box::new(value))));
+                Ok(self.root_place(Root::Local(at)))
+            }
         }
+    }
+
+    fn is_shared(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Named(name, _) if self.classes.get(name).is_some_and(|c| c.shared))
     }
 
     fn expr(&mut self, e: &'a ast::Expr) -> Lowered<Expr> {
@@ -586,7 +701,7 @@ impl<'a> Lowerer<'a> {
                 }
             },
             Ast::Name(name) => match self.lookup(name) {
-                Some(root) => self.read(root, e.span).kind,
+                Some(root) => uncell(self.read(root, e.span)).kind,
                 None if name == "None" && matches!(ty, Ty::Maybe(_)) => ExprKind::None,
                 None => return unsupported(e.span),
             },
@@ -620,18 +735,25 @@ impl<'a> Lowerer<'a> {
             }
             Ast::Field(base, name) => {
                 let base = self.expr(base)?;
+                if shared_inner(&base.ty).is_some() && name == "value" {
+                    return Ok(ExprKind::Field(Box::new(base), 0));
+                }
+                let base = deref(base);
                 match self.field_index(&base.ty, name) {
-                    Some((i, _)) => ExprKind::Field(Box::new(base), i),
+                    Some((i, ty)) => {
+                        uncell(expr(ty, e.span, ExprKind::Field(Box::new(base), i))).kind
+                    }
                     None => return unsupported(e.span),
                 }
             }
             Ast::Index(base, index) => {
-                let base = self.expr(base)?;
+                let base = deref(self.expr(base)?);
                 if list_elem(&base.ty).is_none() {
                     return unsupported(e.span);
                 }
                 ExprKind::Index(Box::new(base), Box::new(self.expr(index)?))
             }
+            Ast::SharedOf(x) => self.cell_of(x)?.kind,
             Ast::Unary(op, x) => ExprKind::Unary(*op, Box::new(self.expr(x)?)),
             Ast::Binary(BinOp::Coalesce, l, r) => {
                 let l = self.expr(l)?;
@@ -767,6 +889,11 @@ impl<'a> Lowerer<'a> {
             let mut values = self.values(args, e.span)?;
             return match (name.as_str(), values.pop()) {
                 ("Some", Some(value)) if values.is_empty() => Ok(ExprKind::Some(Box::new(value))),
+                (SHARED, Some(value)) if values.is_empty() => Ok(ExprKind::Record(vec![value])),
+                ("same", Some(b)) if values.len() == 1 => {
+                    let a = values.pop().expect("two values");
+                    Ok(ExprKind::Same(Box::new(a), Box::new(b)))
+                }
                 ("print", Some(value)) if values.is_empty() => {
                     Ok(ExprKind::Print(Box::new(self.text(value)?)))
                 }
@@ -828,22 +955,33 @@ impl<'a> Lowerer<'a> {
             None => self.place(recv)?.ty().clone(),
         };
         let recv_ty = self.supported(&recv_ty, recv.span)?;
+        let recv_ty = shared_inner(&recv_ty).cloned().unwrap_or(recv_ty);
         let Some(decl) = decl.filter(|d| d.body.is_some()) else {
             return self.builtin(e, recv, &recv_ty, name, args, decl);
         };
         let (this, this_ty) = match self.info.changes_this.contains(&decl.name) {
             true => {
-                let place = self.place(recv)?;
+                let place = deref_place(self.place(recv)?);
                 let ty = place.ty().clone();
                 (Arg::Ref(place), ty)
             }
-            false => (Arg::Value(self.expr(recv)?), recv_ty),
+            false => (Arg::Value(deref(self.recv_value(recv)?)), recv_ty),
         };
+        let lets = std::mem::take(&mut self.place_lets);
         let (id, type_args) = self.func_id(decl, e.id, Some(this_ty), e.span)?;
-        let (prelude, rest) = self.args(&decl.params, args, &type_args, e.span)?;
+        let (mut prelude, rest) = self.args(&decl.params, args, &type_args, e.span)?;
+        prelude.splice(0..0, lets);
         let mut lowered = vec![this];
         lowered.extend(rest);
         Ok(self.sequenced_call(e, prelude, id, lowered))
+    }
+
+    fn recv_value(&mut self, recv: &'a ast::Expr) -> Lowered<Expr> {
+        if self.info.types.contains_key(&recv.id) {
+            return self.expr(recv);
+        }
+        let place = self.place(recv)?;
+        Ok(self.read_place(place, recv.span))
     }
 
     fn builtin(
@@ -857,10 +995,11 @@ impl<'a> Lowerer<'a> {
     ) -> Lowered<ExprKind> {
         Ok(match (recv_ty, name, list_op(name)) {
             (Ty::List(_), "length", _) if args.is_empty() => {
-                ExprKind::Length(Box::new(self.expr(recv)?))
+                ExprKind::Length(Box::new(deref(self.recv_value(recv)?)))
             }
             (Ty::List(_), _, Some(op)) => {
                 let (prelude, place) = self.hoisted_place(recv)?;
+                let place = deref_place(place);
                 let values = self.values(args, e.span)?;
                 let ty = self.ty(e.id);
                 sequenced(
@@ -873,7 +1012,7 @@ impl<'a> Lowerer<'a> {
                     return unsupported(e.span);
                 };
                 let map = HashMap::from([("T".to_string(), (**inner).clone())]);
-                let recv = self.expr(recv)?;
+                let recv = deref(self.recv_value(recv)?);
                 let Some(Arg::Value(reason)) = self.args(&decl.params, args, &map, e.span)?.1.pop()
                 else {
                     return unsupported(e.span);
@@ -888,7 +1027,7 @@ impl<'a> Lowerer<'a> {
                         }
                         _ => HashMap::new(),
                     };
-                    let recv = self.expr(recv)?;
+                    let recv = deref(self.recv_value(recv)?);
                     return self.external(e, decl, vec![recv], args, &map);
                 }
                 None => return unsupported(e.span),
@@ -976,7 +1115,7 @@ impl<'a> Lowerer<'a> {
                 None => positional.next(),
             };
             match i {
-                Some(i) if !params[i].is_rest && !params[i].is_shared => {
+                Some(i) if !params[i].is_rest => {
                     given[i] = Some(&arg.value);
                     order.push(i);
                 }
@@ -1005,7 +1144,7 @@ impl<'a> Lowerer<'a> {
                     early[i] = Some(Arg::Ref(place));
                     continue;
                 }
-                let value = self.expr(value)?;
+                let value = self.arg_value(&params[i], value)?;
                 let at = self.local(value.ty.clone());
                 early[i] = Some(Arg::Value(expr(
                     value.ty.clone(),
@@ -1026,14 +1165,74 @@ impl<'a> Lowerer<'a> {
                 (Some(value), None) if self.info.ref_args.contains_key(&value.id) => {
                     Arg::Ref(self.place(value)?)
                 }
-                (Some(value), None) => Arg::Value(self.expr(value)?),
+                (Some(value), None) => Arg::Value(self.arg_value(param, value)?),
                 (None, _) => match &param.default {
+                    Some(default) if param.is_shared => {
+                        let value = self.default(default, type_args)?;
+                        Arg::Value(self.boxed_cell(value))
+                    }
                     Some(default) => Arg::Value(self.default(default, type_args)?),
                     None => return unsupported(span),
                 },
             });
         }
         Ok((prelude, lowered))
+    }
+
+    fn arg_value(&mut self, param: &Param, value: &'a ast::Expr) -> Lowered<Expr> {
+        match param.is_shared {
+            true => self.cell_value(value),
+            false => self.expr(value),
+        }
+    }
+
+    fn cell_value(&mut self, value: &'a ast::Expr) -> Lowered<Expr> {
+        if let Ast::SharedOf(x) = &value.kind {
+            let shared = self.cell_of(x)?;
+            let ty = cell(elem_of_box(&shared.ty));
+            return Ok(retyped(shared, ty));
+        }
+        if let Ast::Name(name) = &value.kind
+            && let Some(root) = self.lookup(name)
+            && cell_inner(&self.root_ty(root)).is_some()
+        {
+            return Ok(self.read(root, value.span));
+        }
+        let value = self.expr(value)?;
+        if let Some(inner) = shared_inner(&value.ty).cloned() {
+            return Ok(retyped(value, cell(inner)));
+        }
+        Ok(self.boxed_cell(value))
+    }
+
+    fn boxed_cell(&mut self, value: Expr) -> Expr {
+        let ty = cell(value.ty.clone());
+        self.stored(&ty, &mut HashSet::new());
+        let span = value.span;
+        expr(ty, span, ExprKind::Record(vec![value]))
+    }
+
+    fn cell_of(&mut self, x: &'a ast::Expr) -> Lowered<Expr> {
+        let raw = match &x.kind {
+            Ast::Name(name) => match self.lookup(name) {
+                Some(root) => self.read(root, x.span),
+                None => return unsupported(x.span),
+            },
+            Ast::Field(base, name) => {
+                let base = deref(self.expr(base)?);
+                match self.field_index(&base.ty, name) {
+                    Some((i, ty)) => expr(ty, x.span, ExprKind::Field(Box::new(base), i)),
+                    None => return unsupported(x.span),
+                }
+            }
+            _ => return unsupported(x.span),
+        };
+        let Some(inner) = cell_inner(&raw.ty).cloned() else {
+            return unsupported(x.span);
+        };
+        let ty = Ty::Named(SHARED.to_string(), vec![inner]);
+        self.stored(&ty, &mut HashSet::new());
+        Ok(retyped(raw, ty))
     }
 
     fn default(&mut self, e: &'a ast::Expr, type_args: &HashMap<String, Ty>) -> Lowered<Expr> {

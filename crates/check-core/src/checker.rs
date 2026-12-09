@@ -339,7 +339,7 @@ pub(crate) const BUILT_IN_TYPES: &[&str] = &["String", "Int", "Float", "Bool"];
 pub(crate) const MAYBE: &str = "check.std.Maybe";
 pub(crate) const MAP: &str = "Map";
 pub(crate) const SET: &str = "Set";
-pub(crate) const SHARED: &str = "Shared";
+pub const SHARED: &str = "Shared";
 /// The bound a map key or set item's type needs; not a real interface.
 const KEY: &str = "check.std.Key";
 const ANY_GLOBAL: &str = "*";

@@ -552,3 +552,13 @@ fn string_and_number_methods_match_the_interpreter() {
     );
     same("let big = 1e300\nprint(big.round())");
 }
+
+#[test]
+fn memory_stays_bounded_with_shared_objects_and_boxes() {
+    stays_bounded(
+        "shared class Counter(var n: Int, var label: String)\nclass Holder(c: Counter, shared hits: Int)\n\
+         func bump(shared total: Int) { total += 1 }\nvar keep = Counter(0, \"\")\n\
+         for i in 0..100000 {\n  let c = Counter(i, \"c{i}\")\n  let h = Holder(c, hits = 0)\n  shared s = i\n  bump(s)\n\
+           let b = Shared([\"b{i}\"])\n  b.push(\"more\")\n  h.c.n += 1\n  keep = c\n}\nprint(keep.n)",
+    );
+}

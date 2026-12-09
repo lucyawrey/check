@@ -4,6 +4,8 @@ use crate::ast::{BinOp, UnOp};
 use crate::diag::Span;
 use crate::types::Ty;
 
+pub const CELL: &str = "shared cell";
+
 pub type FuncId = usize;
 pub type LocalId = usize;
 pub type GlobalId = usize;
@@ -18,6 +20,8 @@ pub struct Program {
 pub struct Class {
     pub params: Vec<String>,
     pub fields: Vec<(String, Ty)>,
+    pub shared: bool,
+    pub eq: bool,
 }
 
 pub struct Func {
@@ -29,7 +33,7 @@ pub struct Func {
     pub body: Expr,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Root {
     Local(LocalId),
     Global(GlobalId),
@@ -112,6 +116,7 @@ pub enum ExprKind {
     Coalesce(Box<Expr>, Box<Expr>),
     OrPanic(Box<Expr>, Box<Expr>),
     Panic(Box<Expr>),
+    Same(Box<Expr>, Box<Expr>),
     Record(Vec<Expr>),
     Field(Box<Expr>, usize),
     List(Vec<Expr>),

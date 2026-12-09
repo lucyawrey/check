@@ -1,5 +1,6 @@
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 use std::ptr::{copy, copy_nonoverlapping};
+use std::sync::Mutex;
 
 use crate::Panic;
 
@@ -313,4 +314,43 @@ int_ops! {
     check_int_pow => crate::pow,
     check_int_shl => crate::shl,
     check_int_shr => crate::shr,
+}
+
+static PRINTING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static COMPARING: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_printing(p: *const u8) -> bool {
+    let mut printing = PRINTING.lock().expect("one thread");
+    let seen = printing.contains(&(p as usize));
+    if !seen {
+        printing.push(p as usize);
+    }
+    seen
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_printed() {
+    PRINTING.lock().expect("one thread").pop();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_comparing(a: *const u8, b: *const u8) -> bool {
+    let mut comparing = COMPARING.lock().expect("one thread");
+    let pair = (a as usize, b as usize);
+    let seen = comparing.contains(&pair);
+    if !seen {
+        comparing.push(pair);
+    }
+    seen
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_compared() {
+    COMPARING.lock().expect("one thread").pop();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_same(a: *const u8, b: *const u8) -> bool {
+    a == b
 }

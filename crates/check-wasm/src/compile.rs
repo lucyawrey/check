@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use check_core::ast::{BinOp, UnOp};
+use check_core::checker::SHARED;
 use check_core::diag::{Code, Diagnostic, Span};
-use check_core::ir::{Arg, Expr, ExprKind, Func, ListOp, Place, Program, Root, Step};
+use check_core::ir::{Arg, CELL, Expr, ExprKind, Func, ListOp, Place, Program, Root, Step};
 use check_core::types::{Show, Ty};
 use check_runtime::Panic;
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
@@ -213,6 +214,10 @@ impl Gen<'_> {
             }
             _ => unreachable!("a record or class"),
         }
+    }
+
+    fn is_shared(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Named(name, _) if self.program.classes[name].shared)
     }
 
     fn helper_func(&mut self, helper: Helper) -> u32 {
@@ -426,18 +431,34 @@ impl Gen<'_> {
                 });
                 self.append_text(acc, "]");
             }
+            Ty::Named(name, args) if name == CELL => {
+                let inner = &args[0];
+                self.f().local_get(0);
+                self.load(inner, BLOCK_HEADER);
+                self.text_code(inner);
+                return;
+            }
             _ => {
                 let name = match ty {
                     Ty::Named(name, _) => name.as_str(),
                     _ => "",
                 };
+                let labelled = name != SHARED;
+                let guarded = labelled && self.is_shared(ty);
+                if guarded {
+                    self.f().local_get(0);
+                    self.call_rt("check_printing");
+                    self.f().if_(BlockType::Empty);
+                    self.literal("...");
+                    self.f().return_().end();
+                }
                 self.literal(&format!("{name}("));
                 self.f().local_set(acc);
                 for (i, (field_name, field)) in self.fields(ty).iter().enumerate() {
                     let sep = if i > 0 { ", " } else { "" };
                     let label = match field_name {
-                        Some(n) => format!("{sep}{n} = "),
-                        None => sep.to_string(),
+                        Some(n) if labelled => format!("{sep}{n} = "),
+                        _ => sep.to_string(),
                     };
                     if !label.is_empty() {
                         self.append_text(acc, &label);
@@ -448,6 +469,9 @@ impl Gen<'_> {
                     self.append(acc);
                 }
                 self.append_text(acc, ")");
+                if guarded {
+                    self.call_rt("check_printed");
+                }
             }
         }
         self.f().local_get(acc);
@@ -493,6 +517,43 @@ impl Gen<'_> {
                     g.eq_value(elem);
                     unequal(g);
                 });
+            }
+            Ty::Named(name, args) if name == CELL => {
+                for p in [0, 1] {
+                    self.f().local_get(p);
+                    self.load(&args[0], BLOCK_HEADER);
+                }
+                self.eq_value(&args[0]);
+                return;
+            }
+            _ if self.is_shared(ty) => {
+                let Ty::Named(name, _) = ty else {
+                    unreachable!("a shared type is named");
+                };
+                if !self.program.classes[name].eq {
+                    self.f().i32_const(0);
+                    return;
+                }
+                self.f().local_get(0).local_get(1);
+                self.call_rt("check_comparing");
+                self.f().if_(BlockType::Empty).i32_const(1).return_().end();
+                let same = self.temp(ValType::I32);
+                self.f().i32_const(1).local_set(same);
+                self.f().block(BlockType::Empty);
+                for (i, (_, field)) in self.fields(ty).iter().enumerate() {
+                    for p in [0, 1] {
+                        self.f().local_get(p);
+                        self.load(field, field_offset(i));
+                    }
+                    self.eq_value(field);
+                    let mut f = self.f();
+                    f.i32_eqz().if_(BlockType::Empty);
+                    f.i32_const(0).local_set(same).br(1).end();
+                }
+                self.f().end();
+                self.call_rt("check_compared");
+                self.f().local_get(same);
+                return;
             }
             _ => {
                 for (i, (_, field)) in self.fields(ty).iter().enumerate() {
@@ -1005,6 +1066,12 @@ impl Gen<'_> {
                 self.expr(reason)?;
                 self.call_rt("check_panic");
             }
+            ExprKind::Same(a, b) => {
+                self.expr(a)?;
+                self.expr(b)?;
+                let func = self.rt("check_same");
+                self.borrowing(func, &[a.ty.clone(), b.ty.clone()]);
+            }
             ExprKind::OrPanic(x, reason) => {
                 self.expr(x)?;
                 let t = self.set_temp(&x.ty);
@@ -1183,7 +1250,9 @@ impl Gen<'_> {
         let mut indices = indices.iter();
         for (step, ty) in &place.steps {
             self.load_slot(target, &container);
-            self.call_helper(Helper::Unique(container.clone()));
+            if !self.is_shared(&container) {
+                self.call_helper(Helper::Unique(container.clone()));
+            }
             let c = self.temp(ValType::I32);
             self.f().local_tee(c);
             self.store_raw_from_stack(target, &container);
