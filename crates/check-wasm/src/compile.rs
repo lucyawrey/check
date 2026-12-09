@@ -245,7 +245,7 @@ impl<'p> Gen<'p> {
             Ty::Record(names, fields) => (fields.iter().enumerate())
                 .map(|(i, f)| (names.get(i).cloned(), f.clone()))
                 .collect(),
-            Ty::Range => vec![(None, Ty::Int), (None, Ty::Int)],
+            Ty::Range => vec![(None, Ty::Int), (None, Ty::Int), (None, Ty::Bool)],
             Ty::Named(name, args) => {
                 let class = &self.program.classes[name];
                 let map = class.params.iter().cloned().zip(args.clone()).collect();
@@ -639,6 +639,21 @@ impl<'p> Gen<'p> {
                 }
                 self.f().unreachable();
                 return;
+            }
+            Ty::Range => {
+                self.f().local_get(0);
+                self.load(&Ty::Int, field_offset(0));
+                self.call_rt("check_int_text");
+                self.f().local_set(acc).local_get(0);
+                self.load(&Ty::Bool, field_offset(2));
+                self.f().if_(BlockType::Empty);
+                self.append_text(acc, "..=");
+                self.f().else_();
+                self.append_text(acc, "..");
+                self.f().end().local_get(0);
+                self.load(&Ty::Int, field_offset(1));
+                self.call_rt("check_int_text");
+                self.append(acc);
             }
             Ty::Func(..) => {
                 self.f().local_get(0).i32_load(word(12));
@@ -1545,15 +1560,14 @@ impl<'p> Gen<'p> {
                 self.f().local_set(i);
                 self.expr(end)?;
                 self.f().local_set(n);
+                self.expr(inclusive)?;
+                let inclusive = self.set_temp(&Ty::Bool);
                 let depth = self.scopes.len();
                 let mut f = self.f();
                 f.block(BlockType::Empty).loop_(BlockType::Empty);
-                f.local_get(i).local_get(n);
-                if *inclusive {
-                    f.i64_gt_s();
-                } else {
-                    f.i64_ge_s();
-                }
+                f.local_get(i).local_get(n).i64_gt_s();
+                f.local_get(i).local_get(n).i64_ge_s();
+                f.local_get(inclusive).select();
                 f.br_if(1).local_get(i).local_set(*var as u32);
                 f.block(BlockType::Empty);
                 self.labels.push(Label::Break(depth));
@@ -1562,13 +1576,16 @@ impl<'p> Gen<'p> {
                 self.discard(body)?;
                 let mut f = self.f();
                 f.end();
-                if *inclusive {
-                    f.local_get(i).local_get(n).i64_eq().br_if(1);
-                }
+                f.local_get(i)
+                    .local_get(n)
+                    .i64_eq()
+                    .local_get(inclusive)
+                    .i32_and()
+                    .br_if(1);
                 f.local_get(i).i64_const(1).i64_add().local_set(i);
                 f.br(0).end().end();
                 self.labels.truncate(self.labels.len() - 3);
-                self.free.extend([i, n]);
+                self.free.extend([i, n, inclusive]);
             }
             ExprKind::ForList { var, list, body } => {
                 let elem = elem(&list.ty).clone();

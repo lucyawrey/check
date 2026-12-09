@@ -342,6 +342,19 @@ fn entries(e: Expr) -> Option<Expr> {
     Some(retyped(e, Ty::List(Box::new(entry))))
 }
 
+fn settled(ty: Ty) -> Ty {
+    let all = |tys: Vec<Ty>| tys.into_iter().map(settled).collect();
+    match ty {
+        Ty::Var(_) => Ty::Int,
+        Ty::List(elem) => Ty::List(Box::new(settled(*elem))),
+        Ty::Maybe(inner) => Ty::Maybe(Box::new(settled(*inner))),
+        Ty::Func(params, ret) => Ty::Func(all(params), Box::new(settled(*ret))),
+        Ty::Named(name, args) => Ty::Named(name, all(args)),
+        Ty::Record(names, fields) => Ty::Record(names, all(fields)),
+        ty => ty,
+    }
+}
+
 fn is_dyn(ty: &Ty) -> bool {
     matches!(ty, Ty::Named(n, _) if n == DYN)
 }
@@ -419,7 +432,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn ty(&self, id: NodeId) -> Ty {
-        self.info.types[&id].substitute(&self.type_args)
+        settled(self.info.types[&id].substitute(&self.type_args))
     }
 
     fn supported(&mut self, ty: &Ty, span: Span) -> Lowered<Ty> {
@@ -534,7 +547,7 @@ impl<'a> Lowerer<'a> {
 
     fn printable(&mut self, ty: &Ty, span: Span, seen: &mut HashSet<String>) -> Lowered<()> {
         let fields: Vec<Ty> = match ty {
-            Ty::Range => return unsupported(span),
+            Ty::Range => Vec::new(),
             Ty::Maybe(inner) | Ty::List(inner) => vec![(**inner).clone()],
             Ty::Record(_, fields) => fields.clone(),
             Ty::Named(name, args) => {
@@ -1084,8 +1097,22 @@ impl<'a> Lowerer<'a> {
             lowered = self.unwrap_or_return(lowered, span)?;
         }
         if let Some(c) = self.info.coercions.get(&e.id) {
-            if c.maybe_to_float || c.list_to_record {
+            if c.list_to_record {
                 return unsupported(e.span);
+            }
+            if c.maybe_to_float {
+                let span = lowered.span;
+                let (bind, read) = self.subject(lowered);
+                let value = expr(Ty::Int, span, ExprKind::Unwrap(Box::new(read.clone())));
+                let is_some = expr(Ty::Bool, span, ExprKind::IsSome(Box::new(read)));
+                let test = expr(Ty::Bool, span, ExprKind::Seq(vec![bind, is_some]));
+                let none = expr(Ty::maybe(Ty::Float), span, ExprKind::None);
+                let kind = ExprKind::If(
+                    Box::new(test),
+                    Box::new(some(to_float(value))),
+                    Some(Box::new(none)),
+                );
+                lowered = expr(Ty::maybe(Ty::Float), span, kind);
             }
             if c.to_dyn {
                 let dyn_ty = Ty::Named(DYN.to_string(), Vec::new());
@@ -1343,8 +1370,10 @@ impl<'a> Lowerer<'a> {
                 }
                 ExprKind::Coalesce(Box::new(l), Box::new(self.expr(r)?))
             }
-            Ast::Binary(BinOp::Range, l, r) => ExprKind::Record(vec![self.expr(l)?, self.expr(r)?]),
-            Ast::Binary(BinOp::RangeIncl, ..) => return unsupported(e.span),
+            Ast::Binary(op @ (BinOp::Range | BinOp::RangeIncl), l, r) => {
+                let inclusive = expr(Ty::Bool, e.span, ExprKind::Bool(*op == BinOp::RangeIncl));
+                ExprKind::Record(vec![self.expr(l)?, self.expr(r)?, inclusive])
+            }
             Ast::Binary(BinOp::And, l, r) => {
                 let mark = self.is_binds.len();
                 let l = self.expr(l)?;
@@ -1424,18 +1453,20 @@ impl<'a> Lowerer<'a> {
         let mut prelude = None;
         let (range, list) = match &iter.kind {
             Ast::Binary(op @ (BinOp::Range | BinOp::RangeIncl), start, end) => {
-                let range = (self.expr(start)?, self.expr(end)?, *op == BinOp::RangeIncl);
-                (Some(range), None)
+                let inclusive = ExprKind::Bool(*op == BinOp::RangeIncl);
+                let inclusive = expr(Ty::Bool, iter.span, inclusive);
+                (Some((self.expr(start)?, self.expr(end)?, inclusive)), None)
             }
             _ => match self.expr(iter)? {
                 value if value.ty == Ty::Range => {
                     let (span, at) = (value.span, self.local(Ty::Range));
                     prelude = Some(expr(Ty::Void, span, ExprKind::Let(at, Box::new(value))));
-                    let field = |i| {
+                    let field = |i, ty| {
                         let read = expr(Ty::Range, span, ExprKind::Local(at));
-                        expr(Ty::Int, span, ExprKind::Field(Box::new(read), i))
+                        expr(ty, span, ExprKind::Field(Box::new(read), i))
                     };
-                    (Some((field(0), field(1), false)), None)
+                    let range = (field(0, Ty::Int), field(1, Ty::Int), field(2, Ty::Bool));
+                    (Some(range), None)
                 }
                 value if entry_of(&value.ty).is_some() => (None, entries(value)),
                 value => (None, Some(value)),
@@ -1458,7 +1489,7 @@ impl<'a> Lowerer<'a> {
                 var,
                 start: Box::new(start),
                 end: Box::new(end),
-                inclusive,
+                inclusive: Box::new(inclusive),
                 body,
             },
             (None, list) => ExprKind::ForList {
@@ -1739,9 +1770,15 @@ impl<'a> Lowerer<'a> {
             None => None,
         };
         let mut decl = key.and_then(|k| self.decls.get(k.as_str()).copied());
-        let recv_ty = match self.info.types.get(&recv.id) {
-            Some(ty) => ty.substitute(&self.type_args),
-            None => self.place(recv)?.ty().clone(),
+        let recv_ty = match (self.unwrapped.get(&recv.id), self.info.types.get(&recv.id)) {
+            (Some(unwrapped), _) => unwrapped.ty.clone(),
+            (None, Some(ty)) => ty.substitute(&self.type_args),
+            (None, None) => self.place(recv)?.ty().clone(),
+        };
+        let recv_ty = match (&recv_ty, self.info.try_unwraps.contains_key(&recv.id)) {
+            (Ty::Maybe(inner), true) => (**inner).clone(),
+            (Ty::Named(_, args), true) if is_result(&recv_ty) => args[0].clone(),
+            _ => recv_ty,
         };
         let recv_ty = self.supported(&recv_ty, recv.span)?;
         let recv_ty = shared_inner(&recv_ty).cloned().unwrap_or(recv_ty);
@@ -2397,7 +2434,7 @@ impl<'a> Lowerer<'a> {
             var: i,
             start: Box::new(expr(Ty::Int, span, ExprKind::Int(0))),
             end: Box::new(length),
-            inclusive: false,
+            inclusive: Box::new(expr(Ty::Bool, span, ExprKind::Bool(false))),
             body: Box::new(add),
         };
         out.insert(0, bind);

@@ -718,3 +718,13 @@ fn memory_stays_bounded_with_as() {
            let m = d as Map<String, Dyn>\n}\nprint(total)",
     );
 }
+
+#[test]
+fn ranges_as_values_and_maybe_conversions_behave_the_same() {
+    same(
+        "print(0..=3)\nlet r = 2..5\nprint(\"{r} {r == 2..5} {r == 2..=5}\")\nvar n = 0\n\
+         for i in 9223372036854775806..=9223372036854775807 { n += 1 }\nprint(n)\nlet q = 1..=3\nfor i in q { print(i) }\n\
+         let a: Int? = 5\nlet f: Float? = a\nprint(f)\nlet words: String[]? = Some([\"a\"])\nprint(words?.length())\n\
+         var m = [=]\nprint(m)\nfunc size(m: Map<String, List<Int>>) -> Int? { try m[\"a\"].length() }\nprint(size([=]))",
+    );
+}

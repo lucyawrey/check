@@ -126,7 +126,7 @@ pub enum ExprKind {
         var: LocalId,
         start: Box<Expr>,
         end: Box<Expr>,
-        inclusive: bool,
+        inclusive: Box<Expr>,
         body: Box<Expr>,
     },
     Break,
