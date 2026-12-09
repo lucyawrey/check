@@ -173,3 +173,25 @@ pub extern "C" fn check_input(prompt: Str, _: u32) -> Str {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     Str::from_parts(&[line])
 }
+
+fn order(o: std::cmp::Ordering) -> i64 {
+    o as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_int_compare(a: i64, b: i64, _: u32) -> i64 {
+    order(a.cmp(&b))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_float_compare(a: f64, b: f64, _: u32) -> i64 {
+    order(
+        a.partial_cmp(&b)
+            .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_string_compare(a: Str, b: Str, _: u32) -> i64 {
+    order(a.bytes().cmp(b.bytes()))
+}

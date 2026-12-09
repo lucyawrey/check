@@ -619,3 +619,30 @@ fn memory_stays_bounded_with_lambdas() {
            total += words.length()\n  for (j, w) in words.enumerate() { total += j }\n}\nprint(total)",
     );
 }
+
+#[test]
+fn interfaces_printable_and_comparable_behave_the_same() {
+    same(
+        "interface Named {\n  let name: String\n  func greet() -> String { \"hi {this.name}\" }\n}\n\
+         class Player: Named { let name: String }\nclass Pet(name: String, age: Int)\n\
+         implement Named for Pet { func greet() -> String { \"woof {this.name}\" } }\n\
+         implement Printable for Pet { func toString() -> String { \"Pet {this.name}\" } }\n\
+         implement Comparable for Pet { func compare(other: Pet) -> Ordering { this.age.compare(other.age) } }\n\
+         let all: Named[] = [Player(\"ana\"), Pet(\"rex\", 3)]\nfor n in all { print(\"{n.name}: {n.greet()}\") }\n\
+         let pets = [Pet(\"a\", 5), Pet(\"b\", 1), Pet(\"c\", 3)]\nprint(pets.sorted())\nprint(pets.min())\n\
+         print(pets.max())\nprint(Pet(\"x\", 1) < Pet(\"y\", 2))\nprint(Pet(\"x\", 1) >= Pet(\"y\", 2))\nprint(all)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_interfaces() {
+    stays_bounded(
+        "interface Named {\n  let name: String\n  func greet() -> String { \"hi {this.name}\" }\n}\n\
+         class Player: Named { let name: String }\nclass Pet(name: String, age: Int)\n\
+         implement Named for Pet {}\n\
+         implement Comparable for Pet { func compare(other: Pet) -> Ordering { this.age.compare(other.age) } }\n\
+         var total = 0\nfor i in 0..20000 {\n  let all: Named[] = [Player(\"p{i}\"), Pet(\"q{i}\", i)]\n\
+           for n in all { total += n.greet().split().length() }\n  let pets = [Pet(\"a\", i mod 7), Pet(\"b\", 3)].sorted()\n\
+           for p in pets { total += p.age }\n  if Pet(\"x\", i) < Pet(\"y\", 5) { total += 1 }\n}\nprint(total)",
+    );
+}

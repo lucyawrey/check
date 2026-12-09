@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{
     self, BinOp, ClassDecl, ExprKind as Ast, FuncDecl, NodeId, Param, PatternKind, Stmt, StrSeg,
 };
-use crate::checker::{EQ, Info, PRINTABLE, RESULT, Resolved, SHARED};
+use crate::checker::{EQ, Info, MAYBE, ORDERING, PRINTABLE, RESULT, Resolved, SHARED};
 use crate::diag::{Code, Diagnostic, Span};
 use crate::ir::{
     Arg, CELL, Class, Enum, Expr, ExprKind, Func, FuncId, ListOp, LocalId, Panic, Place, Program,
@@ -39,11 +39,18 @@ struct Lowerer<'a> {
     place_lets: Vec<Expr>,
     is_binds: Vec<(&'a str, Root)>,
     lambdas: Vec<(FuncId, Func)>,
+    interfaces: HashSet<&'a str>,
+    concrete: Vec<Ty>,
+    type_ids: HashMap<String, usize>,
+    dispatchers: Vec<(FuncId, Ty, String, Vec<Ty>, Ty, usize)>,
+    to_string: HashMap<String, FuncId>,
+    printed: Vec<Ty>,
 }
 
 pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program> {
     let mut decls = HashMap::new();
     let mut class_decls = HashMap::new();
+    let mut interfaces = HashSet::new();
     for stmt in library.iter().chain(program) {
         let members = match stmt {
             Stmt::Func(decl) => {
@@ -56,6 +63,10 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
                 &c.members
             }
             Stmt::Implement(i) => &i.members,
+            Stmt::Interface(i) => {
+                interfaces.insert(i.name.as_str());
+                &i.members
+            }
             _ => continue,
         };
         for decl in members.methods.iter().chain(&members.statics) {
@@ -80,6 +91,12 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         place_lets: Vec::new(),
         is_binds: Vec::new(),
         lambdas: Vec::new(),
+        interfaces,
+        concrete: Vec::new(),
+        type_ids: HashMap::new(),
+        dispatchers: Vec::new(),
+        to_string: HashMap::new(),
+        printed: Vec::new(),
     };
     let mut body = Vec::new();
     for stmt in program {
@@ -105,12 +122,16 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
             funcs[id] = Some(func);
         }
         let Some(instance) = lowerer.pending.pop() else {
+            if lowerer.finish_interfaces()? {
+                continue;
+            }
             break;
         };
         lowerer.scopes = vec![globals.clone()];
         let id = instance.id;
         funcs[id] = Some(lowerer.func(instance)?);
     }
+    let implementers = lowerer.implementers();
     Ok(Program {
         funcs: funcs
             .into_iter()
@@ -118,8 +139,11 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
             .collect(),
         globals: lowerer.globals,
         main: 0,
+        implementers,
         classes: lowerer.classes,
         enums: lowerer.enums,
+        types: lowerer.concrete,
+        to_string: lowerer.to_string,
     })
 }
 
@@ -378,6 +402,11 @@ impl<'a> Lowerer<'a> {
                 });
             return true;
         }
+        if self.interfaces.contains(name) {
+            return !(self.info.implements.iter()).any(|(ty, ifaces)| {
+                ifaces.contains(name) && !self.info.shapes.contains_key(ty.as_str())
+            });
+        }
         let Some(shape) = self.info.shapes.get(name) else {
             return false;
         };
@@ -401,6 +430,7 @@ impl<'a> Lowerer<'a> {
                         params: shape.params.clone(),
                         variants,
                     });
+                self.concrete_type(Ty::Named(name.to_string(), args.to_vec()));
             }
             return all_stored;
         }
@@ -428,42 +458,211 @@ impl<'a> Lowerer<'a> {
                 shared: decl.is_shared,
                 eq: (self.info.implements.get(name)).is_some_and(|i| i.contains(EQ)),
             });
+        self.concrete_type(Ty::Named(name.to_string(), args.to_vec()));
         true
     }
 
-    fn unprintable_inside(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
-        match ty {
-            Ty::Range => true,
-            Ty::Maybe(inner) | Ty::List(inner) => self.unprintable_inside(inner, seen),
-            Ty::Record(_, fields) => fields.iter().any(|f| self.unprintable_inside(f, seen)),
-            Ty::Named(name, args) => {
-                if !seen.insert(Show(ty).to_string()) {
-                    return false;
-                }
-                if let Some(e) = self.enums.get(name) {
-                    let map = type_map(&e.params, args);
-                    return (self.info.implements.get(name)).is_some_and(|i| i.contains(PRINTABLE))
-                        || (e.variants.iter().flat_map(|v| &v.fields))
-                            .any(|(_, f)| self.unprintable_inside(&f.substitute(&map), seen));
-                }
-                let class = &self.classes[name];
-                let map = type_map(&class.params, args);
-                (self.info.implements.get(name)).is_some_and(|i| i.contains(PRINTABLE))
-                    || (class.fields.iter())
-                        .any(|(_, f)| self.unprintable_inside(&f.substitute(&map), seen))
-            }
-            _ => false,
-        }
-    }
-
-    fn text(&self, e: Expr) -> Lowered<Expr> {
+    fn text(&mut self, e: Expr) -> Lowered<Expr> {
         if e.ty == Ty::Str {
             return Ok(e);
         }
-        if self.unprintable_inside(&e.ty, &mut HashSet::new()) {
-            return unsupported(e.span);
-        }
+        self.printable(&e.ty, e.span, &mut HashSet::new())?;
         Ok(expr(Ty::Str, e.span, ExprKind::Text(Box::new(e))))
+    }
+
+    fn printable(&mut self, ty: &Ty, span: Span, seen: &mut HashSet<String>) -> Lowered<()> {
+        let fields: Vec<Ty> = match ty {
+            Ty::Range => return unsupported(span),
+            Ty::Maybe(inner) | Ty::List(inner) => vec![(**inner).clone()],
+            Ty::Record(_, fields) => fields.clone(),
+            Ty::Named(name, args) => {
+                let shown = Show(ty).to_string();
+                if !seen.insert(shown.clone()) || self.to_string.contains_key(&shown) {
+                    return Ok(());
+                }
+                let printable =
+                    (self.info.implements.get(name)).is_some_and(|i| i.contains(PRINTABLE));
+                if self.interfaces.contains(name.as_str()) {
+                    if printable || name == PRINTABLE {
+                        let id = self.dispatcher(ty, "toString", Vec::new(), Ty::Str);
+                        self.to_string.insert(shown, id);
+                        return Ok(());
+                    }
+                    self.printed.push(ty.clone());
+                    self.implementers_of(name)
+                } else if printable {
+                    let id = self.method_instance(ty, "toString", span)?;
+                    self.to_string.insert(shown, id);
+                    return Ok(());
+                } else if let Some(e) = self.enums.get(name) {
+                    let map = type_map(&e.params, args);
+                    (e.variants.iter().flat_map(|v| &v.fields))
+                        .map(|(_, f)| f.substitute(&map))
+                        .collect()
+                } else {
+                    let class = &self.classes[name];
+                    let map = type_map(&class.params, args);
+                    class
+                        .fields
+                        .iter()
+                        .map(|(_, f)| f.substitute(&map))
+                        .collect()
+                }
+            }
+            _ => Vec::new(),
+        };
+        for f in fields {
+            self.printable(&f, span, seen)?;
+        }
+        Ok(())
+    }
+
+    fn concrete_type(&mut self, ty: Ty) {
+        let shown = Show(&ty).to_string();
+        if !self.type_ids.contains_key(&shown) {
+            self.concrete.push(ty);
+            self.type_ids.insert(shown, self.concrete.len());
+        }
+    }
+
+    fn implementers_of(&self, interface: &str) -> Vec<Ty> {
+        (self.concrete.iter())
+            .filter(|ty| match ty {
+                Ty::Named(name, _) => {
+                    (self.info.implements.get(name)).is_some_and(|i| i.contains(interface))
+                }
+                _ => false,
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn implementers(&self) -> HashMap<String, Vec<usize>> {
+        (self.interfaces.iter())
+            .map(|&i| {
+                let ids = (self.implementers_of(i).iter())
+                    .map(|ty| self.type_ids[&Show(ty).to_string()])
+                    .collect();
+                (i.to_string(), ids)
+            })
+            .collect()
+    }
+
+    fn method_decl(&self, ty: &Ty, name: &str) -> Option<&'a FuncDecl> {
+        let type_name = match ty {
+            Ty::Int => "Int",
+            Ty::Float => "Float",
+            Ty::Bool => "Bool",
+            Ty::Str => "String",
+            Ty::List(_) => "List",
+            Ty::Maybe(_) => MAYBE,
+            Ty::Named(name, _) => name,
+            _ => "",
+        };
+        let key = format!("{type_name}.{name}");
+        let key = self.info.aliases.get(&key).unwrap_or(&key);
+        self.decls.get(key.as_str()).copied()
+    }
+
+    fn method_instance(&mut self, ty: &Ty, name: &str, span: Span) -> Lowered<FuncId> {
+        let Some(decl) = self.method_decl(ty, name).filter(|d| d.body.is_some()) else {
+            return unsupported(span);
+        };
+        if self.info.changes_this.contains(&decl.name) {
+            return unsupported(span);
+        }
+        Ok(self.func_id(decl, decl.id, Some(ty.clone()), span)?.0)
+    }
+
+    fn dispatcher(&mut self, interface: &Ty, name: &str, params: Vec<Ty>, ret: Ty) -> FuncId {
+        let key = format!("dispatch {}.{name}", Show(interface));
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        let id = self.ids.len() + 1;
+        self.ids.insert(key, id);
+        let entry = (
+            id,
+            interface.clone(),
+            name.to_string(),
+            params,
+            ret,
+            usize::MAX,
+        );
+        self.dispatchers.push(entry);
+        id
+    }
+
+    fn finish_interfaces(&mut self) -> Lowered<bool> {
+        let before = (self.to_string.len(), self.pending.len());
+        for ty in self.printed.clone() {
+            let Ty::Named(name, _) = &ty else { continue };
+            for c in self.implementers_of(name) {
+                self.printable(&c, Span::default(), &mut HashSet::new())?;
+            }
+        }
+        let mut changed = before != (self.to_string.len(), self.pending.len());
+        for i in 0..self.dispatchers.len() {
+            let (id, interface, name, params, ret, built) = self.dispatchers[i].clone();
+            let Ty::Named(iface_name, _) = &interface else {
+                continue;
+            };
+            let count = self.implementers_of(iface_name).len();
+            if count == built {
+                continue;
+            }
+            let func = self.build_dispatcher(&interface, &name, params, ret)?;
+            self.lambdas.push((id, func));
+            self.dispatchers[i].5 = count;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    fn build_dispatcher(
+        &mut self,
+        interface: &Ty,
+        name: &str,
+        params: Vec<Ty>,
+        ret: Ty,
+    ) -> Lowered<Func> {
+        let span = Span::default();
+        let Ty::Named(iface_name, _) = interface else {
+            unreachable!("an interface is named");
+        };
+        let mut locals = vec![interface.clone()];
+        locals.extend(params);
+        let mut chain = expr(Ty::Never, span, ExprKind::Unreachable);
+        for c in self.implementers_of(iface_name) {
+            let this = expr(interface.clone(), span, ExprKind::Local(0));
+            let call = match self.field_index(&c, name) {
+                Some((i, ty)) if self.method_decl(&c, name).is_none() => {
+                    let kind = ExprKind::Field(Box::new(retyped(this.clone(), c.clone())), i);
+                    uncell(expr(ty, span, kind))
+                }
+                _ => {
+                    let id = self.method_instance(&c, name, span)?;
+                    let mut call_args = vec![Arg::Value(retyped(this.clone(), c.clone()))];
+                    for (i, ty) in locals.iter().enumerate().skip(1) {
+                        call_args.push(Arg::Value(expr(ty.clone(), span, ExprKind::Local(i))));
+                    }
+                    expr(ret.clone(), span, ExprKind::Call(id, call_args))
+                }
+            };
+            let type_id = self.type_ids[&Show(&c).to_string()];
+            let test = expr(Ty::Bool, span, ExprKind::IsType(Box::new(this), type_id));
+            let kind = ExprKind::If(Box::new(test), Box::new(call), Some(Box::new(chain)));
+            chain = expr(ret.clone(), span, kind);
+        }
+        Ok(Func {
+            name: format!("dispatch {}.{name}", Show(interface)),
+            params: locals.len(),
+            refs: Vec::new(),
+            locals,
+            ret,
+            body: chain,
+            captures: None,
+        })
     }
 
     fn field_index(&self, ty: &Ty, name: &str) -> Option<(usize, Ty)> {
@@ -513,6 +712,9 @@ impl<'a> Lowerer<'a> {
             .map(|(p, ty)| format!("{p} = {}", Show(ty)))
             .collect();
         shown.sort();
+        if let Some(this) = &this {
+            shown.push(format!("this = {}", Show(this)));
+        }
         let name = match shown.is_empty() {
             true => decl.name.clone(),
             false => format!("{}<{}>", decl.name, shown.join(", ")),
@@ -915,6 +1117,12 @@ impl<'a> Lowerer<'a> {
                     return Ok(ExprKind::Field(Box::new(base), 0));
                 }
                 let base = deref(base);
+                if let Ty::Named(iface, _) = &base.ty
+                    && self.interfaces.contains(iface.as_str())
+                {
+                    let id = self.dispatcher(&base.ty, name, Vec::new(), self.ty(e.id));
+                    return Ok(ExprKind::Call(id, vec![Arg::Value(base)]));
+                }
                 match self.field_index(&base.ty, name) {
                     Some((i, ty)) => {
                         uncell(expr(ty, e.span, ExprKind::Field(Box::new(base), i))).kind
@@ -984,6 +1192,10 @@ impl<'a> Lowerer<'a> {
             }
             Ast::Binary(op, l, r) => {
                 let (l, r) = (self.expr(l)?, self.expr(r)?);
+                let ordered = matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge);
+                if ordered && !matches!(l.ty, Ty::Int | Ty::Float | Ty::Str) {
+                    return self.compare_op(*op, l, r, e.span);
+                }
                 binary(*op, l, r)
             }
             Ast::Call(callee, args) => self.call(e, callee, args)?,
@@ -1340,16 +1552,25 @@ impl<'a> Lowerer<'a> {
             Some(Resolved::Variant(_, variant)) => {
                 return self.variant(&self.ty(e.id), variant, args, e.span);
             }
+            Some(Resolved::Dynamic(_)) => None,
             Some(_) => return unsupported(e.span),
             None => None,
         };
-        let decl = key.and_then(|k| self.decls.get(k.as_str()).copied());
+        let mut decl = key.and_then(|k| self.decls.get(k.as_str()).copied());
         let recv_ty = match self.info.types.get(&recv.id) {
             Some(ty) => ty.substitute(&self.type_args),
             None => self.place(recv)?.ty().clone(),
         };
         let recv_ty = self.supported(&recv_ty, recv.span)?;
         let recv_ty = shared_inner(&recv_ty).cloned().unwrap_or(recv_ty);
+        if let Some(Resolved::Dynamic(_)) = self.info.resolved.get(&e.id) {
+            if let Ty::Named(iface, _) = &recv_ty
+                && self.interfaces.contains(iface.as_str())
+            {
+                return self.dispatch_call(e, recv, &recv_ty, name, args);
+            }
+            decl = self.method_decl(&recv_ty, name);
+        }
         let Some(decl) = decl.filter(|d| d.body.is_some()) else {
             return self.builtin(e, recv, &recv_ty, name, args, decl);
         };
@@ -1368,6 +1589,88 @@ impl<'a> Lowerer<'a> {
         let mut lowered = vec![this];
         lowered.extend(rest);
         Ok(self.sequenced_call(e, prelude, id, lowered))
+    }
+
+    fn dispatch_call(
+        &mut self,
+        e: &'a ast::Expr,
+        recv: &'a ast::Expr,
+        recv_ty: &Ty,
+        name: &str,
+        args: &'a [ast::Arg],
+    ) -> Lowered<ExprKind> {
+        let Some(decl) = self.method_decl(recv_ty, name) else {
+            return unsupported(e.span);
+        };
+        let this = deref(self.recv_value(recv)?);
+        let (prelude, rest) = self.args(&decl.params, args, &HashMap::new(), e.span)?;
+        let mut params = Vec::new();
+        for arg in &rest {
+            match arg {
+                Arg::Value(v) => params.push(v.ty.clone()),
+                Arg::Ref(_) => return unsupported(e.span),
+            }
+        }
+        let id = self.dispatcher(recv_ty, name, params, self.ty(e.id));
+        let mut lowered = vec![Arg::Value(this)];
+        lowered.extend(rest);
+        Ok(self.sequenced_call(e, prelude, id, lowered))
+    }
+
+    fn ordering(
+        &mut self,
+        e: &'a ast::Expr,
+        prelude: Vec<Expr>,
+        name: String,
+        values: Vec<Expr>,
+    ) -> ExprKind {
+        let (ordering, span) = (self.ty(e.id), e.span);
+        let cmp = expr(Ty::Int, span, ExprKind::External(name, values));
+        let (bind, read) = self.subject(cmp);
+        let pick = |tag| expr(ordering.clone(), span, ExprKind::Variant(tag, Vec::new()));
+        let zero = expr(Ty::Int, span, ExprKind::Int(0));
+        let is_eq = expr(
+            Ty::Bool,
+            span,
+            binary(BinOp::Eq, read.clone(), zero.clone()),
+        );
+        let is_lt = expr(Ty::Bool, span, binary(BinOp::Lt, read, zero));
+        let rest = ExprKind::If(Box::new(is_eq), Box::new(pick(1)), Some(Box::new(pick(2))));
+        let rest = expr(ordering.clone(), span, rest);
+        let chain = ExprKind::If(Box::new(is_lt), Box::new(pick(0)), Some(Box::new(rest)));
+        let mut items = prelude;
+        items.extend([bind, expr(ordering, span, chain)]);
+        ExprKind::Seq(items)
+    }
+
+    fn compare_op(&mut self, op: BinOp, l: Expr, r: Expr, span: Span) -> Lowered<ExprKind> {
+        let ordering = Ty::Named(ORDERING.to_string(), Vec::new());
+        let id = match &l.ty {
+            Ty::Named(n, _) if self.interfaces.contains(n.as_str()) => {
+                self.dispatcher(&l.ty, "compare", vec![r.ty.clone()], ordering.clone())
+            }
+            ty => self.method_instance(&ty.clone(), "compare", span)?,
+        };
+        let call = expr(
+            ordering,
+            span,
+            ExprKind::Call(id, vec![Arg::Value(l), Arg::Value(r)]),
+        );
+        let (bind, read) = self.subject(call);
+        let tag = if matches!(op, BinOp::Lt | BinOp::Ge) {
+            0
+        } else {
+            2
+        };
+        let mut test = expr(Ty::Bool, span, ExprKind::IsVariant(Box::new(read), tag));
+        if matches!(op, BinOp::Le | BinOp::Ge) {
+            test = expr(
+                Ty::Bool,
+                span,
+                ExprKind::Unary(ast::UnOp::Not, Box::new(test)),
+            );
+        }
+        Ok(ExprKind::Seq(vec![bind, test]))
     }
 
     fn recv_value(&mut self, recv: &'a ast::Expr) -> Lowered<Expr> {
@@ -1493,6 +1796,9 @@ impl<'a> Lowerer<'a> {
             .unwrap_or(&decl.name)
             .replace('.', "_")
             .to_lowercase();
+        if name.ends_with("_compare") {
+            return Ok(self.ordering(e, prelude, name, values));
+        }
         let call = expr(self.ty(e.id), span, ExprKind::External(name, values));
         Ok(sequenced(prelude, call))
     }

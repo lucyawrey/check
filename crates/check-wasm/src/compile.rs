@@ -52,6 +52,7 @@ struct Gen<'p> {
     globals: Vec<u32>,
     literals: BTreeMap<String, Literal>,
     constants: BTreeMap<(String, usize), u32>,
+    type_ids: HashMap<String, usize>,
     helpers: HashMap<String, u32>,
     queue: Vec<Helper>,
     body: Vec<u8>,
@@ -79,6 +80,9 @@ pub fn compile(program: &Program, runtime: &[u8]) -> Compiled<Vec<u8>> {
         globals,
         literals: BTreeMap::new(),
         constants: BTreeMap::new(),
+        type_ids: (program.types.iter().enumerate())
+            .map(|(i, ty)| (Show(ty).to_string(), i + 1))
+            .collect(),
         helpers: HashMap::new(),
         queue: Vec::new(),
         body: Vec::new(),
@@ -260,6 +264,35 @@ impl<'p> Gen<'p> {
         self.f().end();
     }
 
+    fn implementers(&self, ty: &Ty) -> Option<Vec<Ty>> {
+        let Ty::Named(name, _) = ty else {
+            return None;
+        };
+        let ids = self.program.implementers.get(name)?;
+        Some(
+            ids.iter()
+                .map(|&id| self.program.types[id - 1].clone())
+                .collect(),
+        )
+    }
+
+    fn on_type(&mut self, value: u32, ty: &Ty, body: impl FnOnce(&mut Self)) {
+        let id = self.type_ids[&Show(ty).to_string()];
+        self.f().local_get(value).i32_load(word(4));
+        self.f().i32_const(id as i32).i32_eq().if_(BlockType::Empty);
+        body(self);
+        self.f().end();
+    }
+
+    fn type_id(&mut self, block: u32, ty: &Ty) {
+        if let Some(&id) = self.type_ids.get(&Show(ty).to_string()) {
+            self.f()
+                .local_get(block)
+                .i32_const(id as i32)
+                .i32_store(word(4));
+        }
+    }
+
     fn is_shared(&self, ty: &Ty) -> bool {
         matches!(ty, Ty::Named(name, _) if self.program.classes.get(name).is_some_and(|c| c.shared))
     }
@@ -356,6 +389,15 @@ impl<'p> Gen<'p> {
             .i32_sub();
         f.i32_store(word(0)).return_().end();
         match ty {
+            ty if self.implementers(ty).is_some() => {
+                for c in self.implementers(ty).expect("an interface") {
+                    self.on_type(0, &c, |g| {
+                        g.f().local_get(0);
+                        g.release(&c);
+                        g.f().return_();
+                    });
+                }
+            }
             Ty::Func(..) => {
                 let drop_type = self.m.func_type(&[ValType::I32], &[]);
                 let table = self.m.slot_table();
@@ -494,7 +536,25 @@ impl<'p> Gen<'p> {
 
     fn text_body(&mut self, ty: &Ty) {
         let acc = self.temp(ValType::I32);
+        if let Some(&func) = self.program.to_string.get(&Show(ty).to_string()) {
+            self.f().local_get(0);
+            self.call_rt("check_retain");
+            let func = self.base + func as u32;
+            self.f().call(func);
+            return;
+        }
         match ty {
+            ty if self.implementers(ty).is_some() => {
+                for c in self.implementers(ty).expect("an interface") {
+                    self.on_type(0, &c, |g| {
+                        g.f().local_get(0);
+                        g.text_code(&c);
+                        g.f().return_();
+                    });
+                }
+                self.f().unreachable();
+                return;
+            }
             Ty::Func(..) => {
                 self.f().local_get(0).i32_load(word(12));
                 self.call_rt("check_retain");
@@ -619,6 +679,27 @@ impl<'p> Gen<'p> {
         f.local_get(0).local_get(1).i32_eq();
         f.if_(BlockType::Empty).i32_const(1).return_().end();
         match ty {
+            ty if self.implementers(ty).is_some() => {
+                let mut f = self.f();
+                f.local_get(0)
+                    .i32_load(word(4))
+                    .local_get(1)
+                    .i32_load(word(4));
+                f.i32_ne()
+                    .if_(BlockType::Empty)
+                    .i32_const(0)
+                    .return_()
+                    .end();
+                for c in self.implementers(ty).expect("an interface") {
+                    self.on_type(0, &c, |g| {
+                        g.f().local_get(0).local_get(1);
+                        g.eq_value(&c);
+                        g.f().return_();
+                    });
+                }
+                self.f().unreachable();
+                return;
+            }
             Ty::Func(..) => {
                 self.f().i32_const(0);
                 return;
@@ -737,13 +818,16 @@ impl<'p> Gen<'p> {
             f.i32_const(0).i32_const(len).memory_init(0, l.segment);
         }
         let alloc = self.rt("check_alloc");
-        for (&(_, tag), &global) in &self.constants {
+        for ((ty, tag), &global) in &self.constants {
             f.i32_const(field_offset(1) as i32)
                 .call(alloc)
                 .global_set(global);
             f.global_get(global)
-                .i32_const(tag as i32)
+                .i32_const(*tag as i32)
                 .i32_store(word(BLOCK_HEADER));
+            if let Some(&id) = self.type_ids.get(ty) {
+                f.global_get(global).i32_const(id as i32).i32_store(word(4));
+            }
         }
         f.call(main);
         let start = self.m.func(&[], &[], &[], &body);
@@ -1261,6 +1345,7 @@ impl<'p> Gen<'p> {
                     .local_tee(v)
                     .i32_const(*tag as i32)
                     .i32_store(word(BLOCK_HEADER));
+                self.type_id(v, &e.ty);
                 for (i, field) in fields.iter().enumerate() {
                     self.f().local_get(v);
                     self.expr(field)?;
@@ -1356,6 +1441,14 @@ impl<'p> Gen<'p> {
             ExprKind::Unreachable => {
                 self.f().unreachable();
             }
+            ExprKind::IsType(x, id) => {
+                self.expr(x)?;
+                let v = self.set_temp(&x.ty);
+                self.f().local_get(v).i32_load(word(4));
+                self.f().i32_const(*id as i32).i32_eq();
+                self.release_local(v, &x.ty);
+                self.free.push(v);
+            }
             ExprKind::Capture(i) => {
                 self.f().local_get(0);
                 self.load(&e.ty, capture_offset(*i));
@@ -1432,6 +1525,7 @@ impl<'p> Gen<'p> {
                 self.f().i32_const(field_offset(fields.len()) as i32);
                 self.call_rt("check_alloc");
                 self.f().local_set(r);
+                self.type_id(r, &e.ty);
                 for (i, field) in fields.iter().enumerate() {
                     self.f().local_get(r);
                     self.expr(field)?;

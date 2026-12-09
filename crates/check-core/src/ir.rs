@@ -18,6 +18,9 @@ pub struct Program {
     pub main: FuncId,
     pub classes: HashMap<String, Class>,
     pub enums: HashMap<String, Enum>,
+    pub types: Vec<Ty>,
+    pub implementers: HashMap<String, Vec<usize>>,
+    pub to_string: HashMap<String, FuncId>,
 }
 
 pub struct Enum {
@@ -149,6 +152,7 @@ pub enum ExprKind {
     },
     CallValue(Box<Expr>, Vec<Expr>),
     Capture(usize),
+    IsType(Box<Expr>, usize),
     Record(Vec<Expr>),
     Field(Box<Expr>, usize),
     List(Vec<Expr>),
