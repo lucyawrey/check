@@ -646,3 +646,44 @@ fn memory_stays_bounded_with_interfaces() {
            for p in pets { total += p.age }\n  if Pet(\"x\", i) < Pet(\"y\", 5) { total += 1 }\n}\nprint(total)",
     );
 }
+
+#[test]
+fn maps_and_sets_behave_the_same() {
+    same(
+        "var ages = [\"ana\" = 31, \"bo\" = 27]\nprint(ages[\"cy\"])\nages[\"ana\"] = 32\nlet bo = \"bo\"\n\
+         if ages.contains(bo) { ages[bo] += 1 }\nprint(ages.remove(\"ana\"))\nprint(ages.remove(\"zz\"))\nages[\"ana\"] = 1\n\
+         print(ages.keys())\nprint(ages.values())\nprint(\"{ages.length()} {ages.isEmpty()}\")\nlet copy = ages\n\
+         ages[\"cy\"] = 40\nprint(copy)\nprint(ages)\nfor (name, age) in ages { print(\"{name} {age}\") }\n\
+         var tags = Set([\"red\", \"blue\", \"red\"])\ntags.add(\"green\")\ntags.add(\"red\")\nprint(tags)\n\
+         print(tags.remove(\"blue\"))\nprint(tags.remove(\"blue\"))\nprint(\"{tags.contains(\"red\")} {tags.length()}\")\n\
+         enum Dir { Up, Down }\nclass P(x: Int, d: Dir?)\nvar points = [P(1, None) = [1], P(2, Some(Dir.Up)) = [2]]\n\
+         points[P(2, Some(Dir.Up))].push(3)\nprint(points)\nprint(Set([(1, \"x\"), (1, \"x\"), (2, \"y\")]))\n\
+         let none: Map<String, Int> = [=]\nprint(none)\nprint(Set([0]) == Set([0]))",
+    );
+}
+
+#[test]
+fn map_equality_ignores_order_and_follows_float_rules() {
+    same(
+        "let nan = 0.0 / 0.0\nlet m = [\"a\" = nan]\nprint(m == m)\nprint(m == [\"a\" = nan])\n\
+         print([\"z\" = -0.0] == [\"z\" = 0.0])\nprint([\"a\" = 1, \"b\" = 2] == [\"b\" = 2, \"a\" = 1])\n\
+         print([\"a\" = 1] == [\"a\" = 1, \"b\" = 2])\nprint(Set([1, 2]) == Set([2, 1]))\nprint(Set([1]) == Set([2]))",
+    );
+}
+
+#[test]
+fn a_missing_key_panics_the_same() {
+    same(
+        "var m = [\"a\" = [1]]\nlet k = \"a\"\nif m.contains(k) {\n  m.remove(\"a\")\n  print(m[\"a\"])\n}\nm[\"b\"].push(2)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_maps_and_sets() {
+    stays_bounded(
+        "var total = 0\nfor i in 0..20000 {\n  var m = [\"k{i}\" = [i], \"b\" = [1]]\n  let copy = m\n  m[\"b\"].push(2)\n\
+           m[\"c\"] = [3]\n  m[\"k{i}\"] = [4]\n  total += m.keys().length() + copy.values().length()\n  m.remove(\"b\")\n\
+           var s = Set([\"x{i}\", \"y\"])\n  s.add(\"y\")\n  s.remove(\"x{i}\")\n  if s.contains(\"y\") { total += 1 }\n\
+           for (k, v) in m { total += v.length() }\n  if m == copy { total += 1 }\n}\nprint(total)",
+    );
+}

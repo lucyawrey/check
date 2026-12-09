@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{
     self, BinOp, ClassDecl, ExprKind as Ast, FuncDecl, NodeId, Param, PatternKind, Stmt, StrSeg,
 };
-use crate::checker::{EQ, Info, MAYBE, ORDERING, PRINTABLE, RESULT, Resolved, SHARED};
+use crate::checker::{EQ, Info, MAP, MAYBE, ORDERING, PRINTABLE, RESULT, Resolved, SET, SHARED};
 use crate::diag::{Code, Diagnostic, Span};
 use crate::ir::{
     Arg, CELL, Class, Enum, Expr, ExprKind, Func, FuncId, ListOp, LocalId, Panic, Place, Program,
@@ -287,6 +287,19 @@ fn deref_place(mut place: Place) -> Place {
     place
 }
 
+fn entry_of(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Named(name, args) if name == MAP => Some(Ty::Record(Vec::new(), args.clone())),
+        Ty::Named(name, args) if name == SET => Some(args[0].clone()),
+        _ => None,
+    }
+}
+
+fn entries(e: Expr) -> Option<Expr> {
+    let entry = entry_of(&e.ty)?;
+    Some(retyped(e, Ty::List(Box::new(entry))))
+}
+
 fn list_elem(ty: &Ty) -> Option<&Ty> {
     match ty {
         Ty::List(elem) => Some(elem),
@@ -389,6 +402,9 @@ impl<'a> Lowerer<'a> {
 
     fn class(&mut self, name: &str, args: &[Ty], seen: &mut HashSet<String>) -> bool {
         if !seen.insert(Show(&Ty::Named(name.to_string(), args.to_vec())).to_string()) {
+            return true;
+        }
+        if name == MAP || name == SET {
             return true;
         }
         if name == SHARED || name == CELL {
@@ -494,6 +510,8 @@ impl<'a> Lowerer<'a> {
                     let id = self.method_instance(ty, "toString", span)?;
                     self.to_string.insert(shown, id);
                     return Ok(());
+                } else if name == MAP || name == SET {
+                    args.clone()
                 } else if let Some(e) = self.enums.get(name) {
                     let map = type_map(&e.params, args);
                     (e.variants.iter().flat_map(|v| &v.fields))
@@ -695,6 +713,10 @@ impl<'a> Lowerer<'a> {
             Some(Ty::List(elem) | Ty::Maybe(elem)) => {
                 HashMap::from([("T".to_string(), (**elem).clone())])
             }
+            Some(Ty::Named(name, args)) if name == MAP => {
+                type_map(&["K".to_string(), "V".to_string()], args)
+            }
+            Some(Ty::Named(name, args)) if name == SET => type_map(&["T".to_string()], args),
             Some(Ty::Named(name, args)) => match self.enums.get(name) {
                 Some(e) => type_map(&e.params, args),
                 None => type_map(&self.classes[name].params, args),
@@ -920,7 +942,9 @@ impl<'a> Lowerer<'a> {
         for (step, ty) in place.steps {
             let kind = match step {
                 Step::Field(i) => ExprKind::Field(Box::new(read), i),
-                Step::Index(index) => ExprKind::Index(Box::new(read), Box::new(index)),
+                Step::Index(index) | Step::Key(index) => {
+                    ExprKind::Index(Box::new(read), Box::new(index))
+                }
             };
             read = expr(ty, span, kind);
         }
@@ -931,9 +955,9 @@ impl<'a> Lowerer<'a> {
         let mut place = self.place(e)?;
         let mut prelude = std::mem::take(&mut self.place_lets);
         for (step, _) in &mut place.steps {
-            if let Step::Index(index) = step {
-                let at = self.local(Ty::Int);
-                let read = expr(Ty::Int, index.span, ExprKind::Local(at));
+            if let Step::Index(index) | Step::Key(index) = step {
+                let at = self.local(index.ty.clone());
+                let read = expr(index.ty.clone(), index.span, ExprKind::Local(at));
                 let index = std::mem::replace(index, read);
                 prelude.push(expr(
                     Ty::Void,
@@ -969,12 +993,16 @@ impl<'a> Lowerer<'a> {
             }
             Ast::Index(base, index) => {
                 let mut place = deref_place(self.place(base)?);
-                let Some(elem) = list_elem(place.ty()).cloned() else {
-                    return unsupported(e.span);
-                };
                 let mut index = self.expr(index)?;
                 index.span = e.span;
-                place.steps.push((Step::Index(index), elem));
+                let step = match (place.ty(), list_elem(place.ty())) {
+                    (_, Some(elem)) => (Step::Index(index), elem.clone()),
+                    (Ty::Named(name, args), _) if name == MAP => {
+                        (Step::Key(index), args[1].clone())
+                    }
+                    _ => return unsupported(e.span),
+                };
+                place.steps.push(step);
                 Ok(place)
             }
             _ => {
@@ -1079,6 +1107,20 @@ impl<'a> Lowerer<'a> {
                 Some(this) => ExprKind::Local(this),
                 None => return unsupported(e.span),
             },
+            Ast::Map(items) => {
+                let mut pairs = Vec::new();
+                for (k, v) in items {
+                    pairs.push(vec![self.expr(k)?, self.expr(v)?]);
+                }
+                self.filled(ty, e.span, |place| {
+                    (pairs.into_iter())
+                        .map(|pair| {
+                            let put = ExprKind::ListOp(ListOp::Put, place.clone(), pair);
+                            expr(Ty::Void, e.span, put)
+                        })
+                        .collect()
+                })
+            }
             Ast::List(items) => ExprKind::List(
                 (items.iter())
                     .map(|item| self.expr(item))
@@ -1132,7 +1174,8 @@ impl<'a> Lowerer<'a> {
             }
             Ast::Index(base, index) => {
                 let base = deref(self.expr(base)?);
-                if list_elem(&base.ty).is_none() {
+                if list_elem(&base.ty).is_none() && !matches!(&base.ty, Ty::Named(n, _) if n == MAP)
+                {
                     return unsupported(e.span);
                 }
                 ExprKind::Index(Box::new(base), Box::new(self.expr(index)?))
@@ -1268,6 +1311,7 @@ impl<'a> Lowerer<'a> {
                     };
                     (Some((field(0), field(1), false)), None)
                 }
+                value if entry_of(&value.ty).is_some() => (None, entries(value)),
                 value => (None, Some(value)),
             },
         };
@@ -1351,6 +1395,18 @@ impl<'a> Lowerer<'a> {
             let mut values = self.values(args, e.span)?;
             return match (name.as_str(), values.pop()) {
                 ("Some", Some(value)) if values.is_empty() => Ok(ExprKind::Some(Box::new(value))),
+                (SET, Some(list)) if values.is_empty() => {
+                    let (ty, span) = (self.ty(e.id), e.span);
+                    let elem = entry_of(&ty).expect("a set");
+                    let var = self.local(elem.clone());
+                    Ok(self.filled(&ty, span, |place| {
+                        let read = expr(elem, span, ExprKind::Local(var));
+                        let add = ExprKind::ListOp(ListOp::Add, place, vec![read]);
+                        let body = Box::new(expr(Ty::Void, span, add));
+                        let list = Box::new(list);
+                        vec![expr(Ty::Void, span, ExprKind::ForList { var, list, body })]
+                    }))
+                }
                 (SHARED, Some(value)) if values.is_empty() => Ok(ExprKind::Record(vec![value])),
                 ("same", Some(b)) if values.len() == 1 => {
                     let a = values.pop().expect("two values");
@@ -1673,6 +1729,15 @@ impl<'a> Lowerer<'a> {
         Ok(ExprKind::Seq(vec![bind, test]))
     }
 
+    fn filled(&mut self, ty: &Ty, span: Span, fill: impl FnOnce(Place) -> Vec<Expr>) -> ExprKind {
+        let at = self.local(ty.clone());
+        let empty = expr(ty.clone(), span, ExprKind::Empty);
+        let mut items = vec![expr(Ty::Void, span, ExprKind::Let(at, Box::new(empty)))];
+        items.extend(fill(self.root_place(Root::Local(at))));
+        items.push(expr(ty.clone(), span, ExprKind::Local(at)));
+        ExprKind::Seq(items)
+    }
+
     fn recv_value(&mut self, recv: &'a ast::Expr) -> Lowered<Expr> {
         if self.info.types.contains_key(&recv.id) {
             return self.expr(recv);
@@ -1690,7 +1755,51 @@ impl<'a> Lowerer<'a> {
         args: &'a [ast::Arg],
         decl: Option<&'a FuncDecl>,
     ) -> Lowered<ExprKind> {
+        let collection = entry_of(recv_ty).is_some();
         Ok(match (recv_ty, name, list_op(name)) {
+            (_, "length", _) if collection => {
+                ExprKind::Length(Box::new(deref(self.recv_value(recv)?)))
+            }
+            (_, "contains", _) if collection => {
+                let recv = deref(self.recv_value(recv)?);
+                let key = self.values(args, e.span)?.remove(0);
+                ExprKind::Contains(Box::new(recv), Box::new(key))
+            }
+            (_, "keys" | "values", _) if collection => {
+                let span = e.span;
+                let list = entries(deref(self.recv_value(recv)?)).expect("a map");
+                let entry = list_elem(&list.ty).expect("a list").clone();
+                let Ty::Record(_, kv) = &entry else {
+                    unreachable!("map entries are pairs");
+                };
+                let i = (name == "values") as usize;
+                let field_ty = kv[i].clone();
+                let var = self.local(entry.clone());
+                let read = expr(entry, span, ExprKind::Local(var));
+                let field = expr(field_ty, span, ExprKind::Field(Box::new(read), i));
+                let ty = self.ty(e.id);
+                self.filled(&ty, span, |place| {
+                    let push = ExprKind::ListOp(ListOp::Push, place, vec![field]);
+                    let body = Box::new(expr(Ty::Void, span, push));
+                    let list = Box::new(list);
+                    vec![expr(Ty::Void, span, ExprKind::ForList { var, list, body })]
+                })
+            }
+            (_, "remove" | "add", _) if collection => {
+                let op = if name == "add" {
+                    ListOp::Add
+                } else {
+                    ListOp::Remove
+                };
+                let (prelude, place) = self.hoisted_place(recv)?;
+                let place = deref_place(place);
+                let values = self.values(args, e.span)?;
+                let ty = self.ty(e.id);
+                sequenced(
+                    prelude,
+                    expr(ty, e.span, ExprKind::ListOp(op, place, values)),
+                )
+            }
             (Ty::List(_), "length", _) if args.is_empty() => {
                 ExprKind::Length(Box::new(deref(self.recv_value(recv)?)))
             }

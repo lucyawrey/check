@@ -60,6 +60,7 @@ pub enum Root {
 pub enum Step {
     Field(usize),
     Index(Expr),
+    Key(Expr),
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +88,9 @@ pub enum ListOp {
     Pop,
     Insert,
     RemoveAt,
+    Put,
+    Add,
+    Remove,
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +161,8 @@ pub enum ExprKind {
     Field(Box<Expr>, usize),
     List(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
+    Empty,
+    Contains(Box<Expr>, Box<Expr>),
     Length(Box<Expr>),
     Write(Place, Box<Expr>),
     ListOp(ListOp, Place, Vec<Expr>),

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use crate::Panic;
 
+mod index;
 mod methods;
 
 const HEADER: usize = 8;
@@ -144,6 +145,7 @@ fn list_size(stride: u32, cap: usize) -> usize {
 pub extern "C" fn check_list_new(stride: u32, len: u32) -> *mut u8 {
     let list = List(check_alloc(list_size(stride, len as usize) as u32));
     list.set(len as usize, len as usize);
+    unsafe { *list.field(12) = 0 };
     list.0
 }
 

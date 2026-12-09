@@ -14,10 +14,11 @@ pub enum Panic {
     PanicCalled,
     RoundOutOfRange,
     OrPanicOnErr,
+    MissingKey,
 }
 
 impl Panic {
-    pub const ALL: [Panic; 9] = [
+    pub const ALL: [Panic; 10] = [
         Panic::IntegerOverflow,
         Panic::DivisionByZero,
         Panic::NegativeExponent,
@@ -27,6 +28,7 @@ impl Panic {
         Panic::PanicCalled,
         Panic::RoundOutOfRange,
         Panic::OrPanicOnErr,
+        Panic::MissingKey,
     ];
 }
 

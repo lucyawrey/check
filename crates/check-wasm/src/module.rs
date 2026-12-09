@@ -14,7 +14,7 @@ pub struct Module {
     types: TypeSection,
     imports: ImportSection,
     functions: FunctionSection,
-    tables: TableSection,
+    table_base: u32,
     memories: MemorySection,
     globals: GlobalSection,
     exports: ExportSection,
@@ -35,7 +35,7 @@ impl Module {
             types: TypeSection::new(),
             imports: ImportSection::new(),
             functions: FunctionSection::new(),
-            tables: TableSection::new(),
+            table_base: 0,
             memories: MemorySection::new(),
             globals: GlobalSection::new(),
             exports: ExportSection::new(),
@@ -73,7 +73,11 @@ impl Module {
                     self.next_func += s.count();
                     r.parse_function_section(&mut self.functions, s)?;
                 }
-                Payload::TableSection(s) => r.parse_table_section(&mut self.tables, s)?,
+                Payload::TableSection(s) => {
+                    for table in s {
+                        self.table_base = table?.ty.initial as u32;
+                    }
+                }
                 Payload::MemorySection(s) => r.parse_memory_section(&mut self.memories, s)?,
                 Payload::GlobalSection(s) => {
                     self.next_global += s.count();
@@ -162,7 +166,7 @@ impl Module {
     }
 
     pub fn slot_table(&self) -> u32 {
-        self.tables.len()
+        0
     }
 
     pub fn slot(&mut self, func: u32) -> u32 {
@@ -170,7 +174,7 @@ impl Module {
             return slot;
         }
         self.slots.push(func);
-        let slot = self.slots.len() as u32 - 1;
+        let slot = self.table_base + self.slots.len() as u32 - 1;
         self.slot_of.insert(func, slot);
         slot
     }
@@ -185,20 +189,20 @@ impl Module {
     }
 
     pub fn finish(mut self) -> Vec<u8> {
+        let size = (self.table_base as usize + self.slots.len()) as u64;
+        let mut tables = TableSection::new();
+        tables.table(TableType {
+            element_type: RefType::FUNCREF,
+            table64: false,
+            minimum: size,
+            maximum: Some(size),
+            shared: false,
+        });
         if !self.slots.is_empty() {
-            let size = self.slots.len() as u64;
-            let table = self.tables.len();
-            self.tables.table(TableType {
-                element_type: RefType::FUNCREF,
-                table64: false,
-                minimum: size,
-                maximum: Some(size),
-                shared: false,
-            });
             let slots = std::mem::take(&mut self.slots);
             self.elements.active(
-                Some(table),
-                &ConstExpr::i32_const(0),
+                None,
+                &ConstExpr::i32_const(self.table_base as i32),
                 Elements::Functions(slots.into()),
             );
         }
@@ -207,7 +211,7 @@ impl Module {
             .section(&self.types)
             .section(&self.imports)
             .section(&self.functions)
-            .section(&self.tables)
+            .section(&tables)
             .section(&self.memories)
             .section(&self.globals)
             .section(&self.exports)

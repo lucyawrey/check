@@ -145,6 +145,9 @@ dependencies = [
 [[package]]
 name = "check-runtime"
 version = "0.1.0"
+dependencies = [
+ "indexmap",
+]
 
 [[package]]
 name = "check-serde"

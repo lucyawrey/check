@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use check_core::ast::{BinOp, UnOp};
-use check_core::checker::SHARED;
+use check_core::checker::{MAP, SET, SHARED};
 use check_core::diag::{Code, Diagnostic, Span};
 use check_core::ir::{Arg, CELL, Enum, Expr, ExprKind, Func, ListOp, Place, Program, Root, Step};
 use check_core::types::{Show, Ty};
@@ -36,6 +36,8 @@ enum Helper {
     Text(Ty),
     Eq(Ty),
     Drop(usize),
+    Hash(Ty),
+    KeyEq(Ty),
 }
 
 #[derive(Clone, Copy)]
@@ -174,6 +176,25 @@ fn word(offset: u32) -> MemArg {
     mem(&Ty::Bool, offset)
 }
 
+fn entry_of(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Named(name, args) if name == MAP => Some(Ty::Record(Vec::new(), args.clone())),
+        Ty::Named(name, args) if name == SET => Some(args[0].clone()),
+        _ => None,
+    }
+}
+
+fn as_list(ty: &Ty) -> Option<Ty> {
+    entry_of(ty).map(|entry| Ty::List(Box::new(entry)))
+}
+
+fn key_of(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Named(_, args) => args[0].clone(),
+        _ => unreachable!("a map or set"),
+    }
+}
+
 fn elem(ty: &Ty) -> &Ty {
     match ty {
         Ty::List(elem) | Ty::Maybe(elem) => elem,
@@ -304,6 +325,8 @@ impl<'p> Gen<'p> {
             Helper::Text(ty) => format!("text {}", Show(ty)),
             Helper::Eq(ty) => format!("eq {}", Show(ty)),
             Helper::Drop(func) => format!("drop {func}"),
+            Helper::Hash(ty) => format!("hash {}", Show(ty)),
+            Helper::KeyEq(ty) => format!("key eq {}", Show(ty)),
         };
         if let Some(&func) = self.helpers.get(&key) {
             return func;
@@ -341,10 +364,16 @@ impl<'p> Gen<'p> {
     }
 
     fn helper(&mut self, helper: &Helper) {
+        let hashed = match helper {
+            Helper::Hash(ty) => [slot(ty)],
+            _ => [ValType::I32],
+        };
         let (params, results): (&[ValType], &[ValType]) = match helper {
             Helper::Release(_) | Helper::Drop(_) => (&[ValType::I32], &[]),
             Helper::Unique(_) | Helper::Text(_) => (&[ValType::I32], &[ValType::I32]),
             Helper::Eq(_) => (&[ValType::I32, ValType::I32], &[ValType::I32]),
+            Helper::Hash(_) => (&hashed, &[ValType::I64]),
+            Helper::KeyEq(_) => (&[ValType::I64, ValType::I64], &[ValType::I32]),
         };
         self.locals = params.to_vec();
         match helper {
@@ -353,6 +382,16 @@ impl<'p> Gen<'p> {
             Helper::Text(ty) => self.text_body(ty),
             Helper::Eq(ty) => self.eq_body(ty),
             Helper::Drop(func) => self.drop_body(*func),
+            Helper::Hash(ty) => self.hash_body(ty),
+            Helper::KeyEq(ty) => {
+                for p in [0, 1] {
+                    self.f().local_get(p);
+                    if slot(ty) == ValType::I32 {
+                        self.f().i32_wrap_i64();
+                    }
+                }
+                self.eq_value(ty);
+            }
         }
         let body = std::mem::take(&mut self.body);
         let (params, locals) = self.locals.split_at(params.len());
@@ -388,6 +427,8 @@ impl<'p> Gen<'p> {
             .i32_const(1)
             .i32_sub();
         f.i32_store(word(0)).return_().end();
+        let listed = as_list(ty);
+        let ty = listed.as_ref().unwrap_or(ty);
         match ty {
             ty if self.implementers(ty).is_some() => {
                 for c in self.implementers(ty).expect("an interface") {
@@ -413,6 +454,8 @@ impl<'p> Gen<'p> {
                         g.release(elem);
                     });
                 }
+                self.f().local_get(0);
+                self.call_rt("check_index_free");
                 self.f().local_get(0).i32_const(stride(elem) as i32);
                 self.call_rt("check_list_free");
             }
@@ -487,11 +530,14 @@ impl<'p> Gen<'p> {
         f.local_get(0).i32_load(word(0)).i32_const(1).i32_eq();
         f.if_(BlockType::Empty).local_get(0).return_().end();
         let copy = self.temp(ValType::I32);
-        match ty {
+        let listed = as_list(ty);
+        match listed.as_ref().unwrap_or(ty) {
             Ty::List(elem) => {
                 self.f().local_get(0).i32_const(stride(elem) as i32);
                 self.call_rt("check_list_copy");
                 self.f().local_set(copy);
+                self.f().local_get(0).local_get(copy);
+                self.call_rt("check_index_copy");
                 if is_ptr(elem) {
                     self.each_item(copy, |g, i| {
                         g.item_addr(copy, i, elem);
@@ -544,6 +590,45 @@ impl<'p> Gen<'p> {
             return;
         }
         match ty {
+            Ty::Named(name, args) if name == MAP || name == SET => {
+                let entry = entry_of(ty).expect("a map or set");
+                let open = if name == SET { "Set([" } else { "[" };
+                self.literal(open);
+                self.f().local_set(acc);
+                self.each_item(0, |g, i| {
+                    g.f().local_get(i).i64_eqz().i32_eqz().if_(BlockType::Empty);
+                    g.append_text(acc, ", ");
+                    g.f().end();
+                    g.item_addr(0, i, &entry);
+                    g.load(&entry, LIST_HEADER);
+                    if name == SET {
+                        g.text_code(&entry);
+                        g.append(acc);
+                        return;
+                    }
+                    let e = g.set_temp(&entry);
+                    for (at, part) in args.iter().enumerate() {
+                        if at == 1 {
+                            g.append_text(acc, " = ");
+                        }
+                        g.f().local_get(e);
+                        g.load(part, field_offset(at));
+                        g.text_code(part);
+                        g.append(acc);
+                    }
+                    g.free.push(e);
+                });
+                match name == SET {
+                    true => self.append_text(acc, "])"),
+                    false => {
+                        self.len(0);
+                        self.f().i32_eqz().if_(BlockType::Empty);
+                        self.append_text(acc, "=");
+                        self.f().end();
+                        self.append_text(acc, "]");
+                    }
+                }
+            }
             ty if self.implementers(ty).is_some() => {
                 for c in self.implementers(ty).expect("an interface") {
                     self.on_type(0, &c, |g| {
@@ -704,6 +789,47 @@ impl<'p> Gen<'p> {
                 self.f().i32_const(0);
                 return;
             }
+            Ty::Named(name, args) if name == MAP || name == SET => {
+                let entry = entry_of(ty).expect("a map or set");
+                let key = key_of(ty);
+                self.len(0);
+                self.len(1);
+                self.f()
+                    .i32_ne()
+                    .if_(BlockType::Empty)
+                    .i32_const(0)
+                    .return_()
+                    .end();
+                let at = self.temp(ValType::I32);
+                self.each_item(0, |g, i| {
+                    g.item_addr(0, i, &entry);
+                    g.load(&entry, LIST_HEADER);
+                    if name == MAP {
+                        g.load(&key, field_offset(0));
+                    }
+                    let k = g.set_temp(&key);
+                    g.key_call(1, k, &key, "check_index_find");
+                    g.f().local_tee(at).i32_const(0).i32_lt_s();
+                    g.f().if_(BlockType::Empty).i32_const(0).return_().end();
+                    g.free.push(k);
+                    if name == SET {
+                        return;
+                    }
+                    let value = &args[1];
+                    g.item_addr(0, i, &entry);
+                    g.load(&entry, LIST_HEADER);
+                    g.load(value, field_offset(1));
+                    let j = g.temp(ValType::I64);
+                    g.f().local_get(at).i64_extend_i32_u().local_set(j);
+                    g.item_addr(1, j, &entry);
+                    g.load(&entry, LIST_HEADER);
+                    g.load(value, field_offset(1));
+                    g.eq_value(value);
+                    unequal(g);
+                    g.free.push(j);
+                });
+                self.free.push(at);
+            }
             Ty::Maybe(inner) => {
                 let mut f = self.f();
                 f.local_get(0).i32_eqz().local_get(1).i32_eqz().i32_or();
@@ -805,6 +931,211 @@ impl<'p> Gen<'p> {
             }
         }
         self.f().i32_const(1);
+    }
+
+    fn value_of(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Named(_, args) => args[1].clone(),
+            _ => unreachable!("a map"),
+        }
+    }
+
+    fn opened(&mut self, target: Slot, ty: &Ty) -> u32 {
+        self.load_slot(target, ty);
+        self.call_helper(Helper::Unique(ty.clone()));
+        let l = self.temp(ValType::I32);
+        self.f().local_tee(l);
+        self.store_raw_from_stack(target, ty);
+        l
+    }
+
+    fn insert(&mut self, target: Slot, ty: &Ty, key: u32, value: Option<u32>) -> Compiled<()> {
+        let (entry, key_ty) = (entry_of(ty).expect("a map or set"), key_of(ty));
+        let l = self.opened(target, ty);
+        let item = match value {
+            Some(v) => {
+                let r = self.temp(ValType::I32);
+                self.f().i32_const(field_offset(2) as i32);
+                self.call_rt("check_alloc");
+                self.f().local_tee(r).local_get(key);
+                self.store(&key_ty, field_offset(0));
+                self.f().local_get(r).local_get(v);
+                self.store(&self.value_of(ty), field_offset(1));
+                r
+            }
+            None => key,
+        };
+        self.key_call(l, key, &key_ty, "check_index_add");
+        let at = self.temp(ValType::I32);
+        self.f().local_tee(at).i32_const(0).i32_ge_s();
+        let i = self.temp(ValType::I64);
+        self.branch(
+            BlockType::Empty,
+            |g| {
+                g.f().local_get(at).i64_extend_i32_u().local_set(i);
+                let a = g.temp(ValType::I32);
+                g.item_addr(l, i, &entry);
+                g.f().local_tee(a);
+                g.load(&entry, LIST_HEADER);
+                g.f().local_get(a).local_get(item);
+                g.store(&entry, LIST_HEADER);
+                g.release(&entry);
+                g.free.push(a);
+                Ok(())
+            },
+            |g| {
+                g.len(l);
+                g.f().i64_extend_i32_u().local_set(i);
+                g.f().local_get(l).i32_const(stride(&entry) as i32);
+                g.len(l);
+                g.call_rt("check_list_open");
+                g.f().local_tee(l);
+                g.store_raw_from_stack(target, ty);
+                g.item_addr(l, i, &entry);
+                g.f().local_get(item);
+                g.store(&entry, LIST_HEADER);
+                Ok(())
+            },
+        )?;
+        if item != key {
+            self.free.push(item);
+        }
+        self.free.extend([l, at, i]);
+        Ok(())
+    }
+
+    fn collection_op(
+        &mut self,
+        op: ListOp,
+        place: &Place,
+        args: &[Expr],
+        e: &Expr,
+    ) -> Compiled<()> {
+        let ty = place.ty().clone();
+        let (entry, key_ty) = (entry_of(&ty).expect("a map or set"), key_of(&ty));
+        let mut values = Vec::new();
+        for arg in args {
+            self.expr(arg)?;
+            values.push(self.set_temp(&arg.ty));
+        }
+        let indices = self.indices(place)?;
+        let target = self.walk(place, &indices);
+        match op {
+            ListOp::Put => self.insert(target, &ty, values[0], Some(values[1]))?,
+            ListOp::Add => self.insert(target, &ty, values[0], None)?,
+            _ => {
+                let l = self.opened(target, &ty);
+                self.key_call(l, values[0], &key_ty, "check_index_remove");
+                let at = self.temp(ValType::I32);
+                self.f().local_tee(at).i32_const(0).i32_ge_s();
+                let map = entry != key_ty;
+                self.branch(
+                    block_type(&e.ty),
+                    |g| {
+                        let i = g.temp(ValType::I64);
+                        g.f().local_get(at).i64_extend_i32_u().local_set(i);
+                        g.item_addr(l, i, &entry);
+                        g.load(&entry, LIST_HEADER);
+                        let old = g.set_temp(&entry);
+                        g.f()
+                            .local_get(l)
+                            .i32_const(stride(&entry) as i32)
+                            .local_get(at);
+                        g.call_rt("check_list_close");
+                        if map {
+                            let value = g.value_of(&ty);
+                            g.f().local_get(old);
+                            g.load(&value, field_offset(1));
+                            g.retain(&value);
+                            g.release_local(old, &entry);
+                            g.some(&value);
+                        } else {
+                            g.release_local(old, &entry);
+                            g.f().i32_const(1);
+                        }
+                        g.free.extend([i, old]);
+                        Ok(())
+                    },
+                    |g| {
+                        g.f().i32_const(0);
+                        Ok(())
+                    },
+                )?;
+                self.release_local(values[0], &key_ty);
+                self.free.extend([l, at]);
+            }
+        }
+        self.free_slot(target);
+        self.free.extend(values);
+        self.free.extend(indices);
+        Ok(())
+    }
+
+    fn hash_body(&mut self, ty: &Ty) {
+        let fold = |g: &mut Self, fields: Vec<(Ty, u32)>| {
+            g.f().i64_const(0);
+            for (field, offset) in fields {
+                g.f().i64_const(31).i64_mul().local_get(0);
+                g.load(&field, offset);
+                g.hash(&field);
+                g.f().i64_add();
+            }
+        };
+        match ty {
+            Ty::Int => _ = self.f().local_get(0),
+            Ty::Bool => _ = self.f().local_get(0).i64_extend_i32_u(),
+            Ty::Str => {
+                self.f().local_get(0);
+                self.call_rt("check_str_hash");
+            }
+            Ty::Maybe(inner) => {
+                let mut f = self.f();
+                f.local_get(0).i32_eqz().if_(BlockType::Empty);
+                f.i64_const(0).return_().end();
+                self.f().local_get(0);
+                if boxed(inner) {
+                    self.load(inner, BLOCK_HEADER);
+                }
+                self.hash(inner);
+                self.f().i64_const(1).i64_add();
+            }
+            ty if self.enum_of(ty).is_some() => {
+                self.f()
+                    .local_get(0)
+                    .i32_load(word(BLOCK_HEADER))
+                    .i64_extend_i32_u();
+            }
+            Ty::Record(..) => {
+                let fields = self.fields(ty).into_iter();
+                let fields = fields.enumerate().map(|(i, (_, f))| (f, field_offset(i)));
+                fold(self, fields.collect());
+            }
+            Ty::Named(name, _)
+                if self.program.classes.contains_key(name) && !self.is_shared(ty) =>
+            {
+                let fields = self.fields(ty).into_iter();
+                let fields = fields.enumerate().map(|(i, (_, f))| (f, field_offset(i)));
+                fold(self, fields.collect());
+            }
+            _ => _ = self.f().i64_const(0),
+        }
+    }
+
+    fn hash(&mut self, ty: &Ty) {
+        self.call_helper(Helper::Hash(ty.clone()));
+    }
+
+    fn key_call(&mut self, coll: u32, key: u32, ty: &Ty, name: &str) {
+        self.f().local_get(coll).local_get(key);
+        if slot(ty) == ValType::I32 {
+            self.f().i64_extend_i32_u();
+        }
+        self.f().local_get(key);
+        self.hash(ty);
+        let eq = self.helper_func(Helper::KeyEq(ty.clone()));
+        let eq = self.m.slot(eq);
+        self.f().i32_const(eq as i32);
+        self.call_rt(name);
     }
 
     fn start(&mut self, main: u32) {
@@ -1558,6 +1889,62 @@ impl<'p> Gen<'p> {
                 self.f().local_get(l);
                 self.free.push(l);
             }
+            ExprKind::Index(map, key) if entry_of(&map.ty).is_some() => {
+                let entry = entry_of(&map.ty).expect("a map");
+                let (key_ty, value) = (key_of(&map.ty), self.value_of(&map.ty));
+                self.expr(map)?;
+                let m = self.set_temp(&map.ty);
+                self.expr(key)?;
+                let k = self.set_temp(&key_ty);
+                self.key_call(m, k, &key_ty, "check_index_find");
+                let at = self.temp(ValType::I32);
+                self.f().local_tee(at).i32_const(0).i32_ge_s();
+                let wrap = e.ty != value;
+                self.branch(
+                    block_type(&e.ty),
+                    |g| {
+                        let i = g.temp(ValType::I64);
+                        g.f().local_get(at).i64_extend_i32_u().local_set(i);
+                        g.item_addr(m, i, &entry);
+                        g.load(&entry, LIST_HEADER);
+                        g.load(&value, field_offset(1));
+                        g.retain(&value);
+                        if wrap {
+                            g.some(&value);
+                        }
+                        g.free.push(i);
+                        Ok(())
+                    },
+                    |g| {
+                        match wrap {
+                            true => _ = g.f().i32_const(0),
+                            false => g.panic(Panic::MissingKey, e.span),
+                        }
+                        Ok(())
+                    },
+                )?;
+                self.release_local(m, &map.ty);
+                self.release_local(k, &key_ty);
+                self.free.extend([m, k, at]);
+            }
+            ExprKind::Contains(coll, key) => {
+                let key_ty = key_of(&coll.ty);
+                self.expr(coll)?;
+                let c = self.set_temp(&coll.ty);
+                self.expr(key)?;
+                let k = self.set_temp(&key_ty);
+                self.key_call(c, k, &key_ty, "check_index_find");
+                self.f().i32_const(0).i32_ge_s();
+                self.release_local(c, &coll.ty);
+                self.release_local(k, &key_ty);
+                self.free.extend([c, k]);
+            }
+            ExprKind::Empty => {
+                let listed = as_list(&e.ty);
+                let elem = elem(listed.as_ref().unwrap_or(&e.ty));
+                self.f().i32_const(stride(elem) as i32).i32_const(0);
+                self.call_rt("check_list_new");
+            }
             ExprKind::Index(list, index) => {
                 let elem = elem(&list.ty).clone();
                 self.expr(list)?;
@@ -1595,6 +1982,21 @@ impl<'p> Gen<'p> {
                 self.f().i64_extend_i32_u();
                 self.release_local(l, &list.ty);
                 self.free.push(l);
+            }
+            ExprKind::Write(place, value)
+                if matches!(place.steps.last(), Some((Step::Key(_), _))) =>
+            {
+                let mut map = place.clone();
+                map.steps.pop();
+                self.expr(value)?;
+                let v = self.set_temp(&value.ty);
+                let mut indices = self.indices(place)?;
+                let k = indices.pop().expect("a key");
+                let target = self.walk(&map, &indices);
+                self.insert(target, map.ty(), k, Some(v))?;
+                self.free_slot(target);
+                self.free.extend(indices);
+                self.free.extend([k, v]);
             }
             ExprKind::Write(place, value) => {
                 self.expr(value)?;
@@ -1666,9 +2068,9 @@ impl<'p> Gen<'p> {
     fn indices(&mut self, place: &Place) -> Compiled<Vec<u32>> {
         let mut temps = Vec::new();
         for (step, _) in &place.steps {
-            if let Step::Index(index) = step {
+            if let Step::Index(index) | Step::Key(index) = step {
                 self.expr(index)?;
-                temps.push(self.set_temp(&Ty::Int));
+                temps.push(self.set_temp(&index.ty));
             }
         }
         Ok(temps)
@@ -1703,6 +2105,28 @@ impl<'p> Gen<'p> {
                     self.f().local_set(a);
                     self.free.push(c);
                     Slot::Mem(a, LIST_HEADER)
+                }
+                Step::Key(key) => {
+                    let k = *indices.next().expect("an evaluated key");
+                    let entry = entry_of(&container).expect("a map");
+                    self.key_call(c, k, &key_of(&container), "check_index_find");
+                    let i = self.temp(ValType::I32);
+                    self.f().local_tee(i).i32_const(0).i32_lt_s();
+                    self.f().if_(BlockType::Empty);
+                    self.panic(Panic::MissingKey, key.span);
+                    self.f().end();
+                    let at = self.temp(ValType::I64);
+                    self.f().local_get(i).i64_extend_i32_u().local_set(at);
+                    let a = self.temp(ValType::I32);
+                    self.item_addr(c, at, &entry);
+                    self.f().local_tee(a).local_get(a);
+                    self.load(&entry, LIST_HEADER);
+                    self.call_helper(Helper::Unique(entry.clone()));
+                    let r = self.temp(ValType::I32);
+                    self.f().local_tee(r);
+                    self.store(&entry, LIST_HEADER);
+                    self.free.extend([c, i, at, a]);
+                    Slot::Mem(r, field_offset(1))
                 }
             };
             container = ty.clone();
@@ -1749,6 +2173,9 @@ impl<'p> Gen<'p> {
     }
 
     fn list_op(&mut self, op: ListOp, place: &Place, args: &[Expr], e: &Expr) -> Compiled<()> {
+        if matches!(op, ListOp::Put | ListOp::Add | ListOp::Remove) {
+            return self.collection_op(op, place, args, e);
+        }
         let elem = elem(place.ty()).clone();
         let mut values = Vec::new();
         for arg in args {
@@ -1791,7 +2218,7 @@ impl<'p> Gen<'p> {
                 self.f().local_get(item);
                 self.store(&elem, LIST_HEADER);
             }
-            ListOp::Pop | ListOp::RemoveAt => {
+            _ => {
                 self.f().local_get(l);
                 self.store_raw_from_stack(target, place.ty());
                 match op {
