@@ -5,12 +5,12 @@ use check_core::lower::lower;
 use check_core::{Checked, Files, Outcome, Report, check_program, panic_text};
 use wasmtime::{Caller, Engine, Linker, Store, Trap};
 use wasmtime_wasi::WasiCtxBuilder;
-use wasmtime_wasi::cli::StdoutStream;
+use wasmtime_wasi::cli::{StdinStream, StdoutStream};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 
 use crate::{RUNTIME, compile};
 
-pub use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
+pub use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 
 pub struct Executed {
     pub panic: Option<(Code, Option<usize>, Option<String>)>,
@@ -40,7 +40,11 @@ fn read_string(caller: &mut Caller<'_, WasiP1Ctx>, at: u32) -> Option<String> {
 
 impl std::error::Error for HostPanic {}
 
-pub fn execute(wasm: &[u8], stdout: impl StdoutStream + 'static) -> wasmtime::Result<Executed> {
+pub fn execute(
+    wasm: &[u8],
+    stdin: impl StdinStream + 'static,
+    stdout: impl StdoutStream + 'static,
+) -> wasmtime::Result<Executed> {
     let engine = Engine::default();
     let module = wasmtime::Module::new(&engine, wasm)?;
     let mut linker: Linker<WasiP1Ctx> = Linker::new(&engine);
@@ -57,7 +61,7 @@ pub fn execute(wasm: &[u8], stdout: impl StdoutStream + 'static) -> wasmtime::Re
             Err(wasmtime::Error::new(HostPanic(code, at, reason)))
         },
     )?;
-    let ctx = WasiCtxBuilder::new().stdout(stdout).build_p1();
+    let ctx = WasiCtxBuilder::new().stdin(stdin).stdout(stdout).build_p1();
     let mut store = Store::new(&engine, ctx);
     let instance = linker.instantiate(&mut store, &module)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
@@ -87,6 +91,7 @@ pub fn run_program(
     entry: &str,
     files: &dyn Files,
     allow_private: bool,
+    stdin: impl StdinStream + 'static,
     stdout: impl StdoutStream + 'static,
 ) -> Report {
     let Checked {
@@ -107,7 +112,7 @@ pub fn run_program(
             }
         }
     };
-    let (outcome, panic_text) = match compiled.map(|wasm| execute(&wasm, stdout)) {
+    let (outcome, panic_text) = match compiled.map(|wasm| execute(&wasm, stdin, stdout)) {
         None => (Outcome::CheckFailed, None),
         Some(Ok(Executed { panic: None, .. })) => (Outcome::Finished, None),
         Some(Ok(Executed {

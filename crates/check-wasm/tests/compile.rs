@@ -12,7 +12,13 @@ fn output(pipe: &MemoryOutputPipe) -> String {
 fn run_wasm(src: &str) -> (Report, String) {
     let files = MemFiles(HashMap::from([("test.check".to_string(), src.to_string())]));
     let stdout = MemoryOutputPipe::new(1 << 20);
-    let report = run_program("test.check", &files, false, stdout.clone());
+    let report = run_program(
+        "test.check",
+        &files,
+        false,
+        std::io::empty(),
+        stdout.clone(),
+    );
     if let Outcome::CheckFailed = report.outcome {
         let errors: String = (report.diagnostics.iter())
             .map(|d| d.render(&report.sources, false))
@@ -123,7 +129,12 @@ fn stays_bounded(src: &str) {
     assert_eq!(errors.count(), 0, "{src} has errors");
     let program = lower(&checked.program, &checked.library, &checked.info).unwrap();
     let stdout = MemoryOutputPipe::new(1 << 10);
-    let run = execute(&compile(&program, RUNTIME).unwrap(), stdout.clone()).unwrap();
+    let run = execute(
+        &compile(&program, RUNTIME).unwrap(),
+        std::io::empty(),
+        stdout.clone(),
+    )
+    .unwrap();
     assert_eq!(output(&stdout), String::from_utf8(interpreted).unwrap());
     assert!(run.pages < 40, "memory grew to {} pages", run.pages);
 }
@@ -165,7 +176,13 @@ fn dyn_and_optional_chaining_are_unsupported_for_now() {
         "let n: Int? = Some(1)\nprint(n?.toFloat())",
     ] {
         let files = MemFiles(HashMap::from([("test.check".to_string(), src.to_string())]));
-        let report = run_program("test.check", &files, false, MemoryOutputPipe::new(1 << 20));
+        let report = run_program(
+            "test.check",
+            &files,
+            false,
+            std::io::empty(),
+            MemoryOutputPipe::new(1 << 20),
+        );
         let codes: Vec<String> = report
             .diagnostics
             .iter()

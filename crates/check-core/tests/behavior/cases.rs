@@ -5,7 +5,9 @@ use check_core::ast::Stmt;
 use check_core::copy::Text;
 use check_core::diag::Severity;
 use check_core::modules::{MemFiles, entry_of};
-use check_core::{Outcome, Report, run_program, run_source};
+use check_core::{Outcome, Report};
+
+use crate::backend::{run_program, run_source};
 
 fn output(src: &str) -> String {
     let mut out = Vec::new();
