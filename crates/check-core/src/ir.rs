@@ -44,6 +44,7 @@ pub struct Func {
     pub locals: Vec<Ty>,
     pub ret: Ty,
     pub body: Expr,
+    pub captures: Option<Vec<Ty>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -141,6 +142,13 @@ pub enum ExprKind {
     Seq(Vec<Expr>),
     Slice(Box<Expr>, usize, usize),
     Unreachable,
+    Lambda {
+        func: FuncId,
+        captures: Vec<Expr>,
+        sig: String,
+    },
+    CallValue(Box<Expr>, Vec<Expr>),
+    Capture(usize),
     Record(Vec<Expr>),
     Field(Box<Expr>, usize),
     List(Vec<Expr>),

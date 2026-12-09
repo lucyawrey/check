@@ -38,6 +38,7 @@ struct Lowerer<'a> {
     in_main: bool,
     place_lets: Vec<Expr>,
     is_binds: Vec<(&'a str, Root)>,
+    lambdas: Vec<(FuncId, Func)>,
 }
 
 pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program> {
@@ -78,6 +79,7 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         in_main: true,
         place_lets: Vec::new(),
         is_binds: Vec::new(),
+        lambdas: Vec::new(),
     };
     let mut body = Vec::new();
     for stmt in program {
@@ -92,13 +94,20 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         locals: std::mem::take(&mut lowerer.locals),
         ret: Ty::Void,
         body: expr(Ty::Void, Span::default(), ExprKind::Block(body)),
+        captures: None,
     };
     lowerer.in_main = false;
     let globals = lowerer.scopes.pop().expect("the top-level scope");
     let mut funcs = vec![Some(main)];
-    while let Some(instance) = lowerer.pending.pop() {
-        lowerer.scopes = vec![globals.clone()];
+    loop {
         funcs.resize_with(lowerer.ids.len() + 1, || None);
+        for (id, func) in lowerer.lambdas.drain(..) {
+            funcs[id] = Some(func);
+        }
+        let Some(instance) = lowerer.pending.pop() else {
+            break;
+        };
+        lowerer.scopes = vec![globals.clone()];
         let id = instance.id;
         funcs[id] = Some(lowerer.func(instance)?);
     }
@@ -318,6 +327,7 @@ impl<'a> Lowerer<'a> {
             locals: std::mem::take(&mut self.locals),
             ret,
             body,
+            captures: None,
         })
     }
 
@@ -342,6 +352,10 @@ impl<'a> Lowerer<'a> {
             Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Range => true,
             Ty::Maybe(inner) | Ty::List(inner) => self.stored(inner, seen),
             Ty::Record(_, fields) => fields.iter().all(|f| self.stored(f, seen)),
+            Ty::Func(params, ret) => {
+                params.iter().all(|p| self.stored(p, seen))
+                    && (matches!(**ret, Ty::Void | Ty::Never) || self.stored(ret, seen))
+            }
             Ty::Named(name, args) => {
                 args.iter().all(|a| self.stored(a, seen)) && self.class(name, args, seen)
             }
@@ -655,9 +669,33 @@ impl<'a> Lowerer<'a> {
                 Ok(expr(Ty::Void, *span, sequenced(prelude, write)))
             }
             Stmt::Expr(e) => self.expr(e),
-            Stmt::Let { span, .. } | Stmt::RefLet { span, .. } | Stmt::LetPattern { span, .. } => {
-                unsupported(*span)
+            Stmt::LetPattern {
+                pattern,
+                value,
+                otherwise,
+                span,
+                ..
+            } => {
+                let value = self.expr(value)?;
+                let (bind, read) = self.subject(value);
+                let mut conds = vec![bind];
+                self.pattern(pattern, read, &mut conds)?;
+                let matched = all(conds, *span);
+                let kind = match otherwise {
+                    Some(otherwise) => {
+                        let otherwise = self.expr(otherwise)?;
+                        let failed = expr(
+                            Ty::Bool,
+                            *span,
+                            ExprKind::Unary(ast::UnOp::Not, Box::new(matched)),
+                        );
+                        ExprKind::If(Box::new(failed), Box::new(otherwise), None)
+                    }
+                    None => ExprKind::Seq(vec![matched]),
+                };
+                Ok(expr(Ty::Void, *span, kind))
             }
+            Stmt::Let { span, .. } | Stmt::RefLet { span, .. } => unsupported(*span),
             Stmt::Func(ast::FuncDecl { span, .. }) => unsupported(*span),
             Stmt::Class(ast::ClassDecl { span, .. })
             | Stmt::Enum(ast::EnumDecl { span, .. })
@@ -827,6 +865,11 @@ impl<'a> Lowerer<'a> {
                     Some(Resolved::Variant(_, variant)) => {
                         self.variant(ty, variant, &[], e.span)?
                     }
+                    None if matches!(ty, Ty::Func(..))
+                        && self.decls.contains_key(name.as_str()) =>
+                    {
+                        self.named_value(e, name, ty)?
+                    }
                     _ => return unsupported(e.span),
                 },
             },
@@ -895,6 +938,7 @@ impl<'a> Lowerer<'a> {
                 self.unwrap_or_return(x, e.span)?.kind
             }
             Ast::Unary(op, x) => ExprKind::Unary(*op, Box::new(self.expr(x)?)),
+            Ast::Lambda(params, _, body) => self.lambda(e, params, body, ty)?,
             Ast::Match(subject, arms) => self.match_arms(subject, arms, ty, e.span)?,
             Ast::Is(subject, pattern) => {
                 let subject = self.expr(subject)?;
@@ -975,13 +1019,10 @@ impl<'a> Lowerer<'a> {
                 ExprKind::While(Box::new(always), Box::new(self.expr(body)?))
             }
             Ast::For(pattern, iter, body, false) => {
-                let PatternKind::Name(name) = &pattern.kind else {
-                    return unsupported(e.span);
-                };
                 if *ty != Ty::Void {
                     return unsupported(e.span);
                 }
-                self.for_loop(name, iter, body)?
+                self.for_loop(pattern, iter, body)?
             }
             Ast::Break(None) => ExprKind::Break,
             Ast::Continue => ExprKind::Continue,
@@ -995,7 +1036,7 @@ impl<'a> Lowerer<'a> {
 
     fn for_loop(
         &mut self,
-        name: &'a str,
+        pattern: &'a ast::Pattern,
         iter: &'a ast::Expr,
         body: &'a ast::Expr,
     ) -> Lowered<ExprKind> {
@@ -1026,10 +1067,8 @@ impl<'a> Lowerer<'a> {
             },
         };
         self.scopes.push(HashMap::new());
-        let Root::Local(var) = self.declare(name, var_ty) else {
-            unreachable!("a loop variable is in a nested scope");
-        };
-        let body = self.expr(body);
+        let var = self.local(var_ty.clone());
+        let body = self.loop_body(pattern, var, var_ty, body);
         self.scopes.pop();
         let body = Box::new(body?);
         let kind = match (range, list) {
@@ -1052,6 +1091,30 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    fn loop_body(
+        &mut self,
+        pattern: &'a ast::Pattern,
+        var: LocalId,
+        ty: Ty,
+        body: &'a ast::Expr,
+    ) -> Lowered<Expr> {
+        if let PatternKind::Name(name) = &pattern.kind {
+            (self.scopes.last_mut().expect("a scope")).insert(name.as_str(), Root::Local(var));
+            return self.expr(body);
+        }
+        let read = expr(ty, pattern.span, ExprKind::Local(var));
+        let mut conds = Vec::new();
+        self.pattern(pattern, read, &mut conds)?;
+        let body = self.expr(body)?;
+        let ty = body.ty.clone();
+        let span = body.span;
+        Ok(expr(
+            ty,
+            span,
+            ExprKind::Block(vec![all(conds, span), body]),
+        ))
+    }
+
     fn call(
         &mut self,
         e: &'a ast::Expr,
@@ -1059,10 +1122,10 @@ impl<'a> Lowerer<'a> {
         args: &'a [ast::Arg],
     ) -> Lowered<ExprKind> {
         let Ast::Name(name) = &callee.kind else {
-            return unsupported(callee.span);
+            return self.call_value(callee, args);
         };
         if self.lookup(name).is_some() {
-            return unsupported(callee.span);
+            return self.call_value(callee, args);
         }
         match self.info.resolved.get(&e.id) {
             Some(Resolved::Construct(class)) => return self.construct(e, class, args),
@@ -1100,6 +1163,147 @@ impl<'a> Lowerer<'a> {
         let (id, type_args) = self.func_id(decl, e.id, None, callee.span)?;
         let (prelude, args) = self.args(&decl.params, args, &type_args, e.span)?;
         Ok(self.sequenced_call(e, prelude, id, args))
+    }
+
+    fn call_value(&mut self, callee: &'a ast::Expr, args: &'a [ast::Arg]) -> Lowered<ExprKind> {
+        let callee = self.expr(callee)?;
+        if !matches!(callee.ty, Ty::Func(..)) {
+            return unsupported(callee.span);
+        }
+        let args = self.values(args, callee.span)?;
+        Ok(ExprKind::CallValue(Box::new(callee), args))
+    }
+
+    fn named_value(&mut self, e: &'a ast::Expr, name: &str, ty: &Ty) -> Lowered<ExprKind> {
+        let decl = self.decls[name];
+        if decl.body.is_none() {
+            return unsupported(e.span);
+        }
+        let Ty::Func(params, ret) = ty else {
+            unreachable!("a function value has a function type");
+        };
+        let (id, _) = self.func_id(decl, e.id, None, e.span)?;
+        let mut locals = vec![ty.clone()];
+        locals.extend(params.iter().cloned());
+        let args = (1..locals.len())
+            .map(|i| Arg::Value(expr(locals[i].clone(), e.span, ExprKind::Local(i))))
+            .collect();
+        let body = expr((**ret).clone(), e.span, ExprKind::Call(id, args));
+        let wrapper = self.new_func(Func {
+            name: format!("{name} value"),
+            params: locals.len(),
+            refs: Vec::new(),
+            locals,
+            ret: (**ret).clone(),
+            body,
+            captures: Some(Vec::new()),
+        });
+        let sig = (self.info.signatures.get(&decl.id).cloned()).unwrap_or_default();
+        Ok(ExprKind::Lambda {
+            func: wrapper,
+            captures: Vec::new(),
+            sig,
+        })
+    }
+
+    fn new_func(&mut self, func: Func) -> FuncId {
+        let id = self.ids.len() + 1;
+        self.ids.insert(format!("{} #{id}", func.name), id);
+        self.lambdas.push((id, func));
+        id
+    }
+
+    fn lambda(
+        &mut self,
+        e: &'a ast::Expr,
+        params: &'a [Param],
+        body: &'a ast::Expr,
+        ty: &Ty,
+    ) -> Lowered<ExprKind> {
+        let Ty::Func(param_tys, ret) = ty else {
+            unreachable!("a lambda has a function type");
+        };
+        let mut captures = Vec::new();
+        let mut captured = Vec::new();
+        for name in self.info.captures.get(&e.id).into_iter().flatten() {
+            let root = match name.as_str() {
+                "this" => self.this.map(Root::Local),
+                _ => self.lookup(name),
+            };
+            let Some(root) = root else {
+                return unsupported(e.span);
+            };
+            captures.push(self.read(root, e.span));
+            captured.push(name.as_str());
+        }
+        let outer = vec![self.scopes[0].clone()];
+        let saved = (
+            std::mem::replace(&mut self.locals, vec![ty.clone()]),
+            std::mem::replace(&mut self.scopes, outer),
+            self.this.take(),
+            std::mem::replace(&mut self.ret, (**ret).clone()),
+            std::mem::replace(&mut self.in_main, false),
+            std::mem::take(&mut self.is_binds),
+            std::mem::take(&mut self.place_lets),
+        );
+        let lowered = self.lambda_body(e, params, param_tys, body, &captures, &captured);
+        (
+            self.locals,
+            self.scopes,
+            self.this,
+            self.ret,
+            self.in_main,
+            self.is_binds,
+            self.place_lets,
+        ) = saved;
+        let id = self.new_func(lowered?);
+        let sig = (self.info.signatures.get(&e.id).cloned()).unwrap_or_default();
+        Ok(ExprKind::Lambda {
+            func: id,
+            captures,
+            sig,
+        })
+    }
+
+    fn lambda_body(
+        &mut self,
+        e: &'a ast::Expr,
+        params: &'a [Param],
+        param_tys: &[Ty],
+        body: &'a ast::Expr,
+        captures: &[Expr],
+        captured: &[&'a str],
+    ) -> Lowered<Func> {
+        let mut scope = HashMap::new();
+        for (param, ty) in params.iter().zip(param_tys) {
+            if param.is_rest || param.is_ref || param.is_shared {
+                return unsupported(param.span);
+            }
+            let ty = self.supported(ty, param.span)?;
+            scope.insert(param.name.as_str(), Root::Local(self.local(ty)));
+        }
+        let mut prelude = Vec::new();
+        for (i, (capture, name)) in captures.iter().zip(captured).enumerate() {
+            let local = self.local(capture.ty.clone());
+            let read = expr(capture.ty.clone(), e.span, ExprKind::Capture(i));
+            prelude.push(expr(Ty::Void, e.span, ExprKind::Let(local, Box::new(read))));
+            match *name {
+                "this" => self.this = Some(local),
+                name => _ = scope.insert(name, Root::Local(local)),
+            }
+        }
+        self.scopes.push(scope);
+        prelude.push(self.expr(body)?);
+        let ret = self.ret.clone();
+        Ok(Func {
+            name: format!("lambda at {}", e.span.start),
+            params: 1 + params.len(),
+            refs: Vec::new(),
+            locals: std::mem::take(&mut self.locals),
+            body: expr(ret.clone(), e.span, ExprKind::Block(prelude)),
+            ret,
+            captures: Some(captures.iter().map(|c| c.ty.clone()).collect()),
+        })
     }
 
     fn sequenced_call(
@@ -1475,9 +1679,11 @@ impl<'a> Lowerer<'a> {
                 conds.push(test(kind));
             }
             PatternKind::Name(name) => {
-                let at = self.local(subject.ty.clone());
-                (self.scopes.last_mut().expect("a scope")).insert(name.as_str(), Root::Local(at));
-                let bind = expr(Ty::Void, span, ExprKind::Bind(at, Box::new(subject)));
+                let bind = match self.declare(name, subject.ty.clone()) {
+                    Root::Local(at) => ExprKind::Bind(at, Box::new(subject)),
+                    Root::Global(at) => ExprKind::SetGlobal(at, Box::new(subject)),
+                };
+                let bind = expr(Ty::Void, span, bind);
                 conds.push(test(ExprKind::Seq(vec![bind, test(ExprKind::Bool(true))])));
             }
             PatternKind::Literal(lit) => {

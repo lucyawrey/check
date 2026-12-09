@@ -16,6 +16,7 @@ const STRING_HEADER: i32 = 8;
 const BLOCK_HEADER: u32 = 8;
 const LIST_HEADER: u32 = 16;
 const BOX_SIZE: i32 = 16;
+const CLOSURE_HEADER: u32 = 16;
 
 enum Label {
     Plain,
@@ -34,6 +35,7 @@ enum Helper {
     Unique(Ty),
     Text(Ty),
     Eq(Ty),
+    Drop(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -108,7 +110,13 @@ fn unsupported<T>(span: Span) -> Compiled<T> {
 fn is_ptr(ty: &Ty) -> bool {
     matches!(
         ty,
-        Ty::Str | Ty::Maybe(_) | Ty::List(_) | Ty::Record(..) | Ty::Named(..) | Ty::Range
+        Ty::Str
+            | Ty::Maybe(_)
+            | Ty::List(_)
+            | Ty::Record(..)
+            | Ty::Named(..)
+            | Ty::Range
+            | Ty::Func(..)
     )
 }
 
@@ -152,6 +160,10 @@ fn mem(ty: &Ty, offset: u32) -> MemArg {
         target: MemArgTarget::Memory(0),
         ordering: None,
     }
+}
+
+fn capture_offset(i: usize) -> u32 {
+    CLOSURE_HEADER + 8 * i as u32
 }
 
 fn word(offset: u32) -> MemArg {
@@ -253,16 +265,13 @@ impl<'p> Gen<'p> {
     }
 
     fn helper_func(&mut self, helper: Helper) -> u32 {
-        let ty = match &helper {
-            Helper::Release(ty) | Helper::Unique(ty) | Helper::Text(ty) | Helper::Eq(ty) => ty,
+        let key = match &helper {
+            Helper::Release(ty) => format!("release {}", Show(ty)),
+            Helper::Unique(ty) => format!("unique {}", Show(ty)),
+            Helper::Text(ty) => format!("text {}", Show(ty)),
+            Helper::Eq(ty) => format!("eq {}", Show(ty)),
+            Helper::Drop(func) => format!("drop {func}"),
         };
-        let kind = match &helper {
-            Helper::Release(_) => "release",
-            Helper::Unique(_) => "unique",
-            Helper::Text(_) => "text",
-            Helper::Eq(_) => "eq",
-        };
-        let key = format!("{kind} {}", Show(ty));
         if let Some(&func) = self.helpers.get(&key) {
             return func;
         }
@@ -281,7 +290,8 @@ impl<'p> Gen<'p> {
         self.locals = func.locals.iter().map(slot).collect();
         self.local_types = &func.locals;
         self.refs = func.refs.iter().map(|&r| r as u32).collect();
-        self.owned_params = (0..func.params)
+        let env = func.captures.is_some() as usize;
+        self.owned_params = (env..func.params)
             .filter(|&i| is_ptr(&func.locals[i]) && !func.refs.contains(&i))
             .map(|i| (i as u32, func.locals[i].clone()))
             .collect();
@@ -299,7 +309,7 @@ impl<'p> Gen<'p> {
 
     fn helper(&mut self, helper: &Helper) {
         let (params, results): (&[ValType], &[ValType]) = match helper {
-            Helper::Release(_) => (&[ValType::I32], &[]),
+            Helper::Release(_) | Helper::Drop(_) => (&[ValType::I32], &[]),
             Helper::Unique(_) | Helper::Text(_) => (&[ValType::I32], &[ValType::I32]),
             Helper::Eq(_) => (&[ValType::I32, ValType::I32], &[ValType::I32]),
         };
@@ -309,6 +319,7 @@ impl<'p> Gen<'p> {
             Helper::Unique(ty) => self.unique_body(ty),
             Helper::Text(ty) => self.text_body(ty),
             Helper::Eq(ty) => self.eq_body(ty),
+            Helper::Drop(func) => self.drop_body(*func),
         }
         let body = std::mem::take(&mut self.body);
         let (params, locals) = self.locals.split_at(params.len());
@@ -345,6 +356,13 @@ impl<'p> Gen<'p> {
             .i32_sub();
         f.i32_store(word(0)).return_().end();
         match ty {
+            Ty::Func(..) => {
+                let drop_type = self.m.func_type(&[ValType::I32], &[]);
+                let table = self.m.slot_table();
+                let mut f = self.f();
+                f.local_get(0).local_get(0).i32_load(word(8));
+                f.call_indirect(table, drop_type);
+            }
             Ty::List(elem) => {
                 if is_ptr(elem) {
                     self.each_item(0, |g, i| {
@@ -402,6 +420,26 @@ impl<'p> Gen<'p> {
         }
     }
 
+    fn drop_body(&mut self, func: usize) {
+        let captures = self.program.funcs[func]
+            .captures
+            .clone()
+            .unwrap_or_default();
+        for (i, capture) in captures.iter().enumerate() {
+            if is_ptr(capture) {
+                self.f().local_get(0);
+                self.load(capture, capture_offset(i));
+                self.release(capture);
+            }
+        }
+        self.f().local_get(0).i32_load(word(12));
+        self.call_rt("check_release");
+        self.f()
+            .local_get(0)
+            .i32_const(capture_offset(captures.len()) as i32);
+        self.call_rt("check_free");
+    }
+
     fn unique_body(&mut self, ty: &Ty) {
         let mut f = self.f();
         f.local_get(0).i32_load(word(0)).i32_const(1).i32_eq();
@@ -457,6 +495,11 @@ impl<'p> Gen<'p> {
     fn text_body(&mut self, ty: &Ty) {
         let acc = self.temp(ValType::I32);
         match ty {
+            Ty::Func(..) => {
+                self.f().local_get(0).i32_load(word(12));
+                self.call_rt("check_retain");
+                return;
+            }
             Ty::Maybe(inner) => {
                 self.f().local_get(0).i32_eqz().if_(BlockType::Empty);
                 self.literal("None");
@@ -576,6 +619,10 @@ impl<'p> Gen<'p> {
         f.local_get(0).local_get(1).i32_eq();
         f.if_(BlockType::Empty).i32_const(1).return_().end();
         match ty {
+            Ty::Func(..) => {
+                self.f().i32_const(0);
+                return;
+            }
             Ty::Maybe(inner) => {
                 let mut f = self.f();
                 f.local_get(0).i32_eqz().local_get(1).i32_eqz().i32_or();
@@ -1308,6 +1355,55 @@ impl<'p> Gen<'p> {
             }
             ExprKind::Unreachable => {
                 self.f().unreachable();
+            }
+            ExprKind::Capture(i) => {
+                self.f().local_get(0);
+                self.load(&e.ty, capture_offset(*i));
+                self.retain(&e.ty);
+            }
+            ExprKind::Lambda {
+                func,
+                captures,
+                sig,
+            } => {
+                let call = self.m.slot(self.base + *func as u32);
+                let drop = self.helper_func(Helper::Drop(*func));
+                let drop = self.m.slot(drop);
+                let c = self.temp(ValType::I32);
+                self.f().i32_const(capture_offset(captures.len()) as i32);
+                self.call_rt("check_alloc");
+                let mut f = self.f();
+                f.local_tee(c).i32_const(call as i32).i32_store(word(4));
+                f.local_get(c).i32_const(drop as i32).i32_store(word(8));
+                self.f().local_get(c);
+                self.literal(sig);
+                self.f().i32_store(word(12));
+                for (i, capture) in captures.iter().enumerate() {
+                    self.f().local_get(c);
+                    self.expr(capture)?;
+                    self.store(&capture.ty, capture_offset(i));
+                }
+                self.f().local_get(c);
+                self.free.push(c);
+            }
+            ExprKind::CallValue(callee, args) => {
+                self.expr(callee)?;
+                let c = self.set_temp(&callee.ty);
+                self.f().local_get(c);
+                let mut params = vec![ValType::I32];
+                for arg in args {
+                    self.expr(arg)?;
+                    params.push(slot(&arg.ty));
+                }
+                let results: Vec<ValType> = val(&e.ty).into_iter().collect();
+                let ty = self.m.func_type(&params, &results);
+                let table = self.m.slot_table();
+                self.f()
+                    .local_get(c)
+                    .i32_load(word(4))
+                    .call_indirect(table, ty);
+                self.release_local(c, &callee.ty);
+                self.free.push(c);
             }
             ExprKind::Same(a, b) => {
                 self.expr(a)?;

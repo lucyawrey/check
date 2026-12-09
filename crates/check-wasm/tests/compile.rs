@@ -597,3 +597,25 @@ fn memory_stays_bounded_with_enums_and_results() {
            match [\"a{i}\", \"b\", \"c\"] {\n    [first, ...rest] => total += rest.length()\n    _ => total += 0\n  }\n}\nprint(total)",
     );
 }
+
+#[test]
+fn lambdas_and_function_values_behave_the_same() {
+    same(
+        "func apply(f: func(Int) -> Int, x: Int) -> Int { f(x) }\nfunc double(n: Int) -> Int { n * 2 }\n\
+         var n = 1\nlet k = func() => n\nn = 2\nprint(k())\nlet label = \"x\"\n\
+         let show = func(v: Int) -> String { \"{label}={v + n}\" }\nprint(show(1))\nprint(apply(double, 4))\n\
+         print(apply(func(v) => v - n, 4))\nprint(show)\nprint([1, 2, 3].map(func(v) => v * 10))\n\
+         print([1, 2, 3, 4].filter(func(v) => v mod 2 == 0))\nprint([1, 2, 3].find(func(v) => v > 1))\n\
+         print([1, 2, 3].all(func(v) => v > 0))\nprint([\"a\", \"b\"].join(\", \"))\n\
+         for (i, w) in [\"p\", \"q\"].enumerate() { print(\"{i} {w}\") }\nlet (a, b) = (1, \"two\")\nprint(\"{a} {b}\")",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_lambdas() {
+    stays_bounded(
+        "var total = 0\nfor i in 0..50000 {\n  let label = \"n{i}\"\n  let f = func(x: Int) -> Int { x + label.split().length() }\n\
+           let g = f\n  total += g(1)\n  let words = [label, \"b\"].map(func(w) => \"{w}!\").filter(func(w) => w != \"b!\")\n\
+           total += words.length()\n  for (j, w) in words.enumerate() { total += j }\n}\nprint(total)",
+    );
+}
