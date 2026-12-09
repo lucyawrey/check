@@ -2,7 +2,7 @@ use check_core::diag::Sources;
 use check_core::diag::{Code, Severity, Span};
 use check_core::interp::{Panic, panic_code};
 use check_core::lower::lower;
-use check_core::{Checked, Files, Outcome, Report, check_program, panic_text};
+use check_core::{Checked, Files, Outcome, Report, check_program, panic_text, stop_text};
 use wasmtime::{Caller, Engine, Linker, Store, Trap};
 use wasmtime_wasi::WasiCtxBuilder;
 use wasmtime_wasi::cli::{StdinStream, StdoutStream};
@@ -12,8 +12,14 @@ use crate::{RUNTIME, compile};
 
 pub use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 
+pub enum Ended {
+    Finished,
+    Panicked(Code, Option<usize>, Option<String>),
+    Stopped(usize, Option<String>),
+}
+
 pub struct Executed {
-    pub panic: Option<(Code, Option<usize>, Option<String>)>,
+    pub ended: Ended,
     pub pages: u64,
 }
 
@@ -65,15 +71,18 @@ pub fn execute(
     let mut store = Store::new(&engine, ctx);
     let instance = linker.instantiate(&mut store, &module)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
-    let panic = match start.call(&mut store, ()) {
-        Ok(()) => None,
+    let ended = match start.call(&mut store, ()) {
+        Ok(()) => Ended::Finished,
         Err(e) => match e.downcast_ref::<HostPanic>() {
+            Some(HostPanic(check_runtime::STOP, at, reason)) => {
+                Ended::Stopped(*at as usize, reason.clone())
+            }
             Some(HostPanic(code, at, reason)) => {
                 let p = check_runtime::Panic::ALL[*code as usize];
-                Some((panic_code(p), Some(*at as usize), reason.clone()))
+                Ended::Panicked(panic_code(p), Some(*at as usize), reason.clone())
             }
             None if e.downcast_ref::<Trap>() == Some(&Trap::StackOverflow) => {
-                Some((Code::stack_overflow, None, None))
+                Ended::Panicked(Code::stack_overflow, None, None)
             }
             None => return Err(e),
         },
@@ -82,7 +91,7 @@ pub fn execute(
         .get_memory(&mut store, "memory")
         .expect("the runtime exports its memory");
     Ok(Executed {
-        panic,
+        ended,
         pages: memory.size(&store),
     })
 }
@@ -114,14 +123,17 @@ pub fn run_program(
     };
     let (outcome, panic_text) = match compiled.map(|wasm| execute(&wasm, stdin, stdout)) {
         None => (Outcome::CheckFailed, None),
-        Some(Ok(Executed { panic: None, .. })) => (Outcome::Finished, None),
-        Some(Ok(Executed {
-            panic: Some((code, at, reason)),
-            ..
-        })) => (
-            Outcome::Panicked(code),
-            Some(text(code, at, reason, &sources)),
-        ),
+        Some(Ok(Executed { ended, .. })) => match ended {
+            Ended::Finished => (Outcome::Finished, None),
+            Ended::Panicked(code, at, reason) => (
+                Outcome::Panicked(code),
+                Some(text(code, at, reason, &sources)),
+            ),
+            Ended::Stopped(at, err) => (
+                Outcome::Stopped,
+                Some(stop_text(Span::new(at, at), err, &sources)),
+            ),
+        },
         Some(Err(e)) => {
             let code = Code::internal_error;
             let reason = Some(format!("{e:#}"));

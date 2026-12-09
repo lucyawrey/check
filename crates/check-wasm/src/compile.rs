@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use check_core::ast::{BinOp, UnOp};
 use check_core::checker::SHARED;
 use check_core::diag::{Code, Diagnostic, Span};
-use check_core::ir::{Arg, CELL, Expr, ExprKind, Func, ListOp, Place, Program, Root, Step};
+use check_core::ir::{Arg, CELL, Enum, Expr, ExprKind, Func, ListOp, Place, Program, Root, Step};
 use check_core::types::{Show, Ty};
 use check_runtime::Panic;
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
@@ -49,10 +49,12 @@ struct Gen<'p> {
     base: u32,
     globals: Vec<u32>,
     literals: BTreeMap<String, Literal>,
+    constants: BTreeMap<(String, usize), u32>,
     helpers: HashMap<String, u32>,
     queue: Vec<Helper>,
     body: Vec<u8>,
     locals: Vec<ValType>,
+    local_types: &'p [Ty],
     free: Vec<u32>,
     owned_params: Vec<(u32, Ty)>,
     refs: Vec<u32>,
@@ -74,10 +76,12 @@ pub fn compile(program: &Program, runtime: &[u8]) -> Compiled<Vec<u8>> {
         base,
         globals,
         literals: BTreeMap::new(),
+        constants: BTreeMap::new(),
         helpers: HashMap::new(),
         queue: Vec::new(),
         body: Vec::new(),
         locals: Vec::new(),
+        local_types: &[],
         free: Vec::new(),
         owned_params: Vec::new(),
         refs: Vec::new(),
@@ -161,7 +165,7 @@ fn elem(ty: &Ty) -> &Ty {
     }
 }
 
-impl Gen<'_> {
+impl<'p> Gen<'p> {
     fn f(&mut self) -> InstructionSink<'_> {
         InstructionSink::new(&mut self.body)
     }
@@ -216,8 +220,36 @@ impl Gen<'_> {
         }
     }
 
+    fn enum_of(&self, ty: &Ty) -> Option<&'p Enum> {
+        let program = self.program;
+        match ty {
+            Ty::Named(name, _) => program.enums.get(name),
+            _ => None,
+        }
+    }
+
+    fn variant_fields(&self, ty: &Ty, tag: usize) -> Vec<Ty> {
+        let (Some(e), Ty::Named(_, args)) = (self.enum_of(ty), ty) else {
+            unreachable!("an enum");
+        };
+        let map = e.params.iter().cloned().zip(args.clone()).collect();
+        (e.variants[tag].fields.iter())
+            .map(|(_, f)| f.substitute(&map))
+            .collect()
+    }
+
+    fn on_tag(&mut self, value: u32, tag: usize, body: impl FnOnce(&mut Self)) {
+        self.f().local_get(value).i32_load(word(BLOCK_HEADER));
+        self.f()
+            .i32_const(tag as i32)
+            .i32_eq()
+            .if_(BlockType::Empty);
+        body(self);
+        self.f().end();
+    }
+
     fn is_shared(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::Named(name, _) if self.program.classes[name].shared)
+        matches!(ty, Ty::Named(name, _) if self.program.classes.get(name).is_some_and(|c| c.shared))
     }
 
     fn helper_func(&mut self, helper: Helper) -> u32 {
@@ -245,8 +277,9 @@ impl Gen<'_> {
         self.f().call(func);
     }
 
-    fn func(&mut self, func: &Func) -> Compiled<()> {
+    fn func(&mut self, func: &'p Func) -> Compiled<()> {
         self.locals = func.locals.iter().map(slot).collect();
+        self.local_types = &func.locals;
         self.refs = func.refs.iter().map(|&r| r as u32).collect();
         self.owned_params = (0..func.params)
             .filter(|&i| is_ptr(&func.locals[i]) && !func.refs.contains(&i))
@@ -331,6 +364,26 @@ impl Gen<'_> {
                 }
                 self.f().local_get(0).i32_const(BOX_SIZE);
                 self.call_rt("check_free");
+            }
+            ty if self.enum_of(ty).is_some() => {
+                let count = self.enum_of(ty).expect("an enum").variants.len();
+                for tag in 0..count {
+                    let fields = self.variant_fields(ty, tag);
+                    self.on_tag(0, tag, |g| {
+                        for (i, field) in fields.iter().enumerate() {
+                            if is_ptr(field) {
+                                g.f().local_get(0);
+                                g.load(field, field_offset(i + 1));
+                                g.release(field);
+                            }
+                        }
+                        g.f()
+                            .local_get(0)
+                            .i32_const(field_offset(fields.len() + 1) as i32);
+                        g.call_rt("check_free");
+                        g.f().return_();
+                    });
+                }
             }
             _ => {
                 let fields = self.fields(ty);
@@ -438,6 +491,39 @@ impl Gen<'_> {
                 self.text_code(inner);
                 return;
             }
+            ty if self.enum_of(ty).is_some() => {
+                let e = self.enum_of(ty).expect("an enum");
+                for (tag, variant) in e.variants.iter().enumerate() {
+                    let fields = self.variant_fields(ty, tag);
+                    self.on_tag(0, tag, |g| {
+                        if fields.is_empty() {
+                            g.literal(&variant.name);
+                            g.f().return_();
+                            return;
+                        }
+                        g.literal(&format!("{}(", variant.name));
+                        g.f().local_set(acc);
+                        for (i, field) in fields.iter().enumerate() {
+                            let sep = if i > 0 { ", " } else { "" };
+                            let label = match variant.fields[i].0.as_str() {
+                                "" => sep.to_string(),
+                                n => format!("{sep}{n} = "),
+                            };
+                            if !label.is_empty() {
+                                g.append_text(acc, &label);
+                            }
+                            g.f().local_get(0);
+                            g.load(field, field_offset(i + 1));
+                            g.text_code(field);
+                            g.append(acc);
+                        }
+                        g.append_text(acc, ")");
+                        g.f().local_get(acc).return_();
+                    });
+                }
+                self.f().unreachable();
+                return;
+            }
             _ => {
                 let name = match ty {
                     Ty::Named(name, _) => name.as_str(),
@@ -518,6 +604,30 @@ impl Gen<'_> {
                     unequal(g);
                 });
             }
+            ty if self.enum_of(ty).is_some() => {
+                let count = self.enum_of(ty).expect("an enum").variants.len();
+                let mut f = self.f();
+                f.local_get(0).i32_load(word(BLOCK_HEADER));
+                f.local_get(1).i32_load(word(BLOCK_HEADER));
+                f.i32_ne()
+                    .if_(BlockType::Empty)
+                    .i32_const(0)
+                    .return_()
+                    .end();
+                for tag in 0..count {
+                    let fields = self.variant_fields(ty, tag);
+                    self.on_tag(0, tag, |g| {
+                        for (i, field) in fields.iter().enumerate() {
+                            for p in [0, 1] {
+                                g.f().local_get(p);
+                                g.load(field, field_offset(i + 1));
+                            }
+                            g.eq_value(field);
+                            unequal(g);
+                        }
+                    });
+                }
+            }
             Ty::Named(name, args) if name == CELL => {
                 for p in [0, 1] {
                     self.f().local_get(p);
@@ -578,6 +688,15 @@ impl Gen<'_> {
             f.i32_const(len).call(new_string).global_set(l.global);
             f.global_get(l.global).i32_const(STRING_HEADER).i32_add();
             f.i32_const(0).i32_const(len).memory_init(0, l.segment);
+        }
+        let alloc = self.rt("check_alloc");
+        for (&(_, tag), &global) in &self.constants {
+            f.i32_const(field_offset(1) as i32)
+                .call(alloc)
+                .global_set(global);
+            f.global_get(global)
+                .i32_const(tag as i32)
+                .i32_store(word(BLOCK_HEADER));
         }
         f.call(main);
         let start = self.m.func(&[], &[], &[], &body);
@@ -1060,11 +1179,135 @@ impl Gen<'_> {
                 )?;
                 self.free.push(t);
             }
-            ExprKind::Panic(reason) => {
-                self.f().i32_const(Panic::PanicCalled as i32);
+            ExprKind::Panic(code, reason) => {
+                self.f().i32_const(*code as i32);
                 self.at(e.span);
                 self.expr(reason)?;
                 self.call_rt("check_panic");
+            }
+            ExprKind::Stop(reason) => {
+                self.at(e.span);
+                match reason {
+                    Some(reason) => self.expr(reason)?,
+                    None => _ = self.f().i32_const(0),
+                }
+                self.call_rt("check_stop");
+            }
+            ExprKind::Variant(tag, fields) if fields.is_empty() => {
+                let key = (Show(&e.ty).to_string(), *tag);
+                let global = match self.constants.get(&key) {
+                    Some(&g) => g,
+                    None => {
+                        let g = self.m.global(ValType::I32);
+                        self.constants.insert(key, g);
+                        g
+                    }
+                };
+                self.f().global_get(global);
+                self.call_rt("check_retain");
+            }
+            ExprKind::Variant(tag, fields) => {
+                let v = self.temp(ValType::I32);
+                self.f().i32_const(field_offset(fields.len() + 1) as i32);
+                self.call_rt("check_alloc");
+                self.f()
+                    .local_tee(v)
+                    .i32_const(*tag as i32)
+                    .i32_store(word(BLOCK_HEADER));
+                for (i, field) in fields.iter().enumerate() {
+                    self.f().local_get(v);
+                    self.expr(field)?;
+                    self.store(&field.ty, field_offset(i + 1));
+                }
+                self.f().local_get(v);
+                self.free.push(v);
+            }
+            ExprKind::IsVariant(x, tag) => {
+                self.expr(x)?;
+                let v = self.set_temp(&x.ty);
+                self.f().local_get(v).i32_load(word(BLOCK_HEADER));
+                self.f().i32_const(*tag as i32).i32_eq();
+                self.release_local(v, &x.ty);
+                self.free.push(v);
+            }
+            ExprKind::VariantField(x, _, i) => {
+                self.expr(x)?;
+                let v = self.set_temp(&x.ty);
+                self.f().local_get(v);
+                self.load(&e.ty, field_offset(i + 1));
+                self.retain(&e.ty);
+                self.release_local(v, &x.ty);
+                self.free.push(v);
+            }
+            ExprKind::IsSome(x) => {
+                self.expr(x)?;
+                let v = self.set_temp(&x.ty);
+                self.f().local_get(v).i32_const(0).i32_ne();
+                self.release_local(v, &x.ty);
+                self.free.push(v);
+            }
+            ExprKind::Unwrap(x) => {
+                self.expr(x)?;
+                self.unwrap(elem(&x.ty));
+            }
+            ExprKind::Bind(local, value) => {
+                self.expr(value)?;
+                let local = *local as u32;
+                self.store_slot(Slot::Local(local), &value.ty);
+                let held = self.scopes.iter().flatten().any(|(l, _)| *l == local);
+                if is_ptr(&value.ty) && !held {
+                    let scope = self.scopes.last_mut().expect("a bind is in a block");
+                    scope.push((local, value.ty.clone()));
+                }
+            }
+            ExprKind::Declare(local) => {
+                let local = *local as u32;
+                let ty = &self.local_types[local as usize];
+                if is_ptr(ty) {
+                    let ty = ty.clone();
+                    self.f().i32_const(0).local_set(local);
+                    self.scopes
+                        .last_mut()
+                        .expect("a declaration is in a block")
+                        .push((local, ty));
+                }
+            }
+            ExprKind::Seq(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if i + 1 == items.len() {
+                        self.value_or_discard(item, &e.ty)?;
+                    } else {
+                        self.discard(item)?;
+                    }
+                }
+            }
+            ExprKind::Slice(list, before, after) => {
+                let elem = elem(&list.ty).clone();
+                self.expr(list)?;
+                let l = self.set_temp(&list.ty);
+                let s = stride(&elem) as i32;
+                let mut f = self.f();
+                f.local_get(l).i32_const(s).i32_const(*before as i32);
+                f.local_get(l)
+                    .i32_load(word(4))
+                    .i32_const(*after as i32)
+                    .i32_sub();
+                self.call_rt("check_list_slice");
+                let copy = self.set_temp(&list.ty);
+                if is_ptr(&elem) {
+                    self.each_item(copy, |g, i| {
+                        g.item_addr(copy, i, &elem);
+                        g.load(&elem, LIST_HEADER);
+                        g.call_rt("check_retain");
+                        g.f().drop();
+                    });
+                }
+                self.release_local(l, &list.ty);
+                self.f().local_get(copy);
+                self.free.extend([l, copy]);
+            }
+            ExprKind::Unreachable => {
+                self.f().unreachable();
             }
             ExprKind::Same(a, b) => {
                 self.expr(a)?;

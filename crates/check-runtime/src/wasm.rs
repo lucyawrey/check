@@ -194,6 +194,21 @@ pub extern "C" fn check_list_open(list: *mut u8, stride: u32, at: u32) -> *mut u
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn check_list_slice(list: *mut u8, stride: u32, start: u32, end: u32) -> *mut u8 {
+    let old = List(list);
+    let len = (end - start) as usize;
+    let slice = List(check_list_new(stride, len as u32));
+    unsafe {
+        copy_nonoverlapping(
+            old.item(stride, start as usize),
+            slice.item(stride, 0),
+            len * stride as usize,
+        );
+    }
+    slice.0
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn check_list_close(list: *mut u8, stride: u32, at: u32) {
     let list = List(list);
     let (len, at) = (list.len(), at as usize);
@@ -283,6 +298,12 @@ fn stop(p: Panic, at: u32) -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn check_panic(code: u32, at: u32, reason: Str) -> ! {
     unsafe { host_panic(code, at, reason) };
+    core::arch::wasm32::unreachable()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_stop(at: u32, reason: Str) -> ! {
+    unsafe { host_panic(crate::STOP, at, reason) };
     core::arch::wasm32::unreachable()
 }
 

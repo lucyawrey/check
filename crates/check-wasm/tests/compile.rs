@@ -562,3 +562,38 @@ fn memory_stays_bounded_with_shared_objects_and_boxes() {
            let b = Shared([\"b{i}\"])\n  b.push(\"more\")\n  h.c.n += 1\n  keep = c\n}\nprint(keep.n)",
     );
 }
+
+#[test]
+fn enums_match_and_try_behave_the_same() {
+    same(
+        "enum Tree {\n  Leaf\n  Node(Tree, String, Tree)\n}\nenum Pick { One(name: String), Two(Int, Int) }\n\
+         func count(t: Tree) -> Int {\n  match t {\n    Leaf => 0\n    Node(l, _, r) => count(l) + 1 + count(r)\n  }\n}\n\
+         let t = Tree.Node(Tree.Node(Tree.Leaf, \"a\", Tree.Leaf), \"b\", Tree.Leaf)\nprint(t)\nprint(count(t))\n\
+         print(Pick.One(\"x\"))\nprint(Pick.Two(1, 2) == Pick.Two(1, 2))\nprint(Pick.Two(1, 2) == Pick.Two(2, 1))\n\
+         func parse(s: String) -> Result<Int, String> {\n  match Int.parse(s) { Some(n) => Ok(n), None => Err(\"bad {s}\") }\n}\n\
+         func sum(a: String, b: String) -> Result<Int, String> { Ok(try parse(a) + try parse(b)) }\n\
+         func half(s: String) -> Int? { let n = try Int.parse(s)\n  n div 2 }\n\
+         print(sum(\"1\", \"2\"))\nprint(sum(\"1\", \"x\"))\nprint(half(\"8\"))\nprint(half(\"x\"))\nprint(parse(\"x\") ?? 7)\n\
+         for words in [[], [\"a\"], [\"a\", \"b\", \"c\"]] {\n  let said = match words {\n    [] => \"none\"\n    [w] => \"one {w}\"\n    [first, ...rest] => \"{first} then {rest}\"\n  }\n  print(said)\n}\n\
+         for n in [0, 3, 12] {\n  print(match n { 0 => \"zero\", 1..10 => \"small\", _ => \"big\" })\n}\n\
+         if Int.parse(\"4\") is Some(k) and k > 2 { print(k) }",
+    );
+    same(
+        "func parse(s: String) -> Result<Int, String> { Err(\"bad {s}\") }\nparse(\"x\").orPanic(\"needed\")",
+    );
+    same(
+        "func parse(s: String) -> Result<Int, String> { Err(\"bad {s}\") }\nprint(\"before\")\nlet n = try parse(\"x\")\nprint(n)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_enums_and_results() {
+    stays_bounded(
+        "enum Tree {\n  Leaf\n  Node(Tree, String, Tree)\n}\n\
+         func parse(s: String) -> Result<Int, String> {\n  match Int.parse(s) { Some(n) => Ok(n), None => Err(\"bad {s}\") }\n}\n\
+         var total = 0\nfor i in 0..50000 {\n  let t = Tree.Node(Tree.Leaf, \"n{i}\", Tree.Node(Tree.Leaf, \"m\", Tree.Leaf))\n\
+           match t {\n    Node(_, name, Node(_, _, _)) => total += name.split().length()\n    _ => total += 0\n  }\n\
+           total += parse(\"{i}\") ?? 0\n  total += parse(\"x{i}\") ?? 0\n\
+           match [\"a{i}\", \"b\", \"c\"] {\n    [first, ...rest] => total += rest.length()\n    _ => total += 0\n  }\n}\nprint(total)",
+    );
+}

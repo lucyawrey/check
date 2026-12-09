@@ -3,10 +3,11 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{
     self, BinOp, ClassDecl, ExprKind as Ast, FuncDecl, NodeId, Param, PatternKind, Stmt, StrSeg,
 };
-use crate::checker::{EQ, Info, PRINTABLE, Resolved, SHARED};
+use crate::checker::{EQ, Info, PRINTABLE, RESULT, Resolved, SHARED};
 use crate::diag::{Code, Diagnostic, Span};
 use crate::ir::{
-    Arg, CELL, Class, Expr, ExprKind, Func, FuncId, ListOp, LocalId, Place, Program, Root, Step,
+    Arg, CELL, Class, Enum, Expr, ExprKind, Func, FuncId, ListOp, LocalId, Panic, Place, Program,
+    Root, Step, Variant,
 };
 use crate::types::{Show, Ty};
 
@@ -25,6 +26,8 @@ struct Lowerer<'a> {
     decls: HashMap<&'a str, &'a FuncDecl>,
     class_decls: HashMap<&'a str, &'a ClassDecl>,
     classes: HashMap<String, Class>,
+    enums: HashMap<String, Enum>,
+    ret: Ty,
     ids: HashMap<String, FuncId>,
     pending: Vec<Instance<'a>>,
     type_args: HashMap<String, Ty>,
@@ -34,6 +37,7 @@ struct Lowerer<'a> {
     this: Option<LocalId>,
     in_main: bool,
     place_lets: Vec<Expr>,
+    is_binds: Vec<(&'a str, Root)>,
 }
 
 pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program> {
@@ -62,6 +66,8 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         decls,
         class_decls,
         classes: HashMap::new(),
+        enums: HashMap::new(),
+        ret: Ty::Void,
         ids: HashMap::new(),
         pending: Vec::new(),
         type_args: HashMap::new(),
@@ -71,6 +77,7 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         this: None,
         in_main: true,
         place_lets: Vec::new(),
+        is_binds: Vec::new(),
     };
     let mut body = Vec::new();
     for stmt in program {
@@ -103,6 +110,7 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         globals: lowerer.globals,
         main: 0,
         classes: lowerer.classes,
+        enums: lowerer.enums,
     })
 }
 
@@ -157,6 +165,39 @@ fn shared_inner(ty: &Ty) -> Option<&Ty> {
         Ty::Named(name, args) if name == SHARED => args.first(),
         _ => None,
     }
+}
+
+fn is_result(ty: &Ty) -> bool {
+    matches!(ty, Ty::Named(name, _) if name == RESULT)
+}
+
+fn elem_of_maybe(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Maybe(inner) => (**inner).clone(),
+        _ => unreachable!("a maybe"),
+    }
+}
+
+fn all(conds: Vec<Expr>, span: Span) -> Expr {
+    let mut conds = conds.into_iter();
+    let first = conds
+        .next()
+        .unwrap_or(expr(Ty::Bool, span, ExprKind::Bool(true)));
+    conds.fold(first, |acc, c| {
+        expr(
+            Ty::Bool,
+            span,
+            ExprKind::Binary(BinOp::And, Box::new(acc), Box::new(c)),
+        )
+    })
+}
+
+fn str_expr(text: &str, span: Span) -> Expr {
+    expr(Ty::Str, span, ExprKind::Str(text.to_string()))
+}
+
+fn concat(parts: Vec<Expr>, span: Span) -> Expr {
+    expr(Ty::Str, span, ExprKind::Concat(parts))
 }
 
 fn cell(ty: Ty) -> Ty {
@@ -242,6 +283,7 @@ impl<'a> Lowerer<'a> {
             unreachable!("a function's type is a function type");
         };
         let ret = self.supported(&ret, decl.span)?;
+        self.ret = ret.clone();
         let changes_this = self.info.changes_this.contains(&decl.name) || self.is_init(decl);
         let mut refs = Vec::new();
         self.this = None;
@@ -322,14 +364,35 @@ impl<'a> Lowerer<'a> {
                 });
             return true;
         }
-        let (Some(&decl), Some(shape)) = (self.class_decls.get(name), self.info.shapes.get(name))
-        else {
+        let Some(shape) = self.info.shapes.get(name) else {
             return false;
         };
-        if shape.is_enum {
-            return false;
-        }
         let map = type_map(&shape.params, args);
+        if shape.is_enum {
+            let variants: Vec<Variant> = (shape.variants.iter())
+                .map(|(name, fields)| Variant {
+                    name: name.clone(),
+                    fields: (fields.iter())
+                        .map(|f| (f.name.clone(), f.ty.clone()))
+                        .collect(),
+                })
+                .collect();
+            let all_stored = (variants.iter())
+                .flat_map(|v| &v.fields)
+                .all(|(_, ty)| self.stored(&ty.substitute(&map), seen));
+            if all_stored {
+                (self.enums)
+                    .entry(name.to_string())
+                    .or_insert_with(|| Enum {
+                        params: shape.params.clone(),
+                        variants,
+                    });
+            }
+            return all_stored;
+        }
+        let Some(&decl) = self.class_decls.get(name) else {
+            return false;
+        };
         let fields: Vec<(String, Ty)> = (shape.variants[0].1.iter())
             .zip(&decl.fields)
             .map(|(f, d)| match d.is_shared {
@@ -362,6 +425,12 @@ impl<'a> Lowerer<'a> {
             Ty::Named(name, args) => {
                 if !seen.insert(Show(ty).to_string()) {
                     return false;
+                }
+                if let Some(e) = self.enums.get(name) {
+                    let map = type_map(&e.params, args);
+                    return (self.info.implements.get(name)).is_some_and(|i| i.contains(PRINTABLE))
+                        || (e.variants.iter().flat_map(|v| &v.fields))
+                            .any(|(_, f)| self.unprintable_inside(&f.substitute(&map), seen));
                 }
                 let class = &self.classes[name];
                 let map = type_map(&class.params, args);
@@ -413,7 +482,10 @@ impl<'a> Lowerer<'a> {
             Some(Ty::List(elem) | Ty::Maybe(elem)) => {
                 HashMap::from([("T".to_string(), (**elem).clone())])
             }
-            Some(Ty::Named(name, args)) => type_map(&self.classes[name].params, args),
+            Some(Ty::Named(name, args)) => match self.enums.get(name) {
+                Some(e) => type_map(&e.params, args),
+                None => type_map(&self.classes[name].params, args),
+            },
             _ => HashMap::new(),
         };
         for (param, ty) in self.info.type_args.get(&call).into_iter().flatten() {
@@ -497,7 +569,26 @@ impl<'a> Lowerer<'a> {
         lowered
     }
 
+    fn with_is_binds<T>(
+        &mut self,
+        mark: usize,
+        lower: impl FnOnce(&mut Self) -> Lowered<T>,
+    ) -> Lowered<T> {
+        let scope = self.is_binds[mark..].iter().copied().collect();
+        self.scopes.push(scope);
+        let lowered = lower(self);
+        self.scopes.pop();
+        lowered
+    }
+
     fn stmt(&mut self, stmt: &'a Stmt) -> Lowered<Expr> {
+        let mark = self.is_binds.len();
+        let lowered = self.stmt_kind(stmt);
+        self.is_binds.truncate(mark);
+        lowered
+    }
+
+    fn stmt_kind(&mut self, stmt: &'a Stmt) -> Lowered<Expr> {
         match stmt {
             Stmt::Let {
                 name,
@@ -529,6 +620,21 @@ impl<'a> Lowerer<'a> {
                     Root::Global(i) => ExprKind::SetGlobal(i, Box::new(value)),
                 };
                 Ok(expr(Ty::Void, *span, kind))
+            }
+            Stmt::Let {
+                id,
+                name,
+                span,
+                is_shared: false,
+                value: None,
+                ..
+            } => {
+                let ty = self.ty(*id);
+                let ty = self.supported(&ty, *span)?;
+                Ok(match self.declare(name, ty) {
+                    Root::Local(i) => expr(Ty::Void, *span, ExprKind::Declare(i)),
+                    Root::Global(_) => expr(Ty::Void, *span, ExprKind::Block(Vec::new())),
+                })
             }
             Stmt::Assign {
                 target,
@@ -653,8 +759,11 @@ impl<'a> Lowerer<'a> {
         let ty = self.supported(&ty, e.span)?;
         let kind = self.kind(e, &ty)?;
         let mut lowered = expr(ty, e.span, kind);
+        if let Some(&span) = self.info.try_unwraps.get(&e.id) {
+            lowered = self.unwrap_or_return(lowered, span)?;
+        }
         if let Some(c) = self.info.coercions.get(&e.id) {
-            if c.maybe_to_float || c.ok || c.to_dyn || c.list_to_record {
+            if c.maybe_to_float || c.to_dyn || c.list_to_record {
                 return unsupported(e.span);
             }
             if c.to_float {
@@ -662,6 +771,17 @@ impl<'a> Lowerer<'a> {
             }
             for _ in 0..c.wraps {
                 lowered = some(lowered);
+            }
+            if c.ok {
+                let Ty::Named(_, args) = &self.ret else {
+                    return unsupported(e.span);
+                };
+                let ty = Ty::Named(
+                    RESULT.to_string(),
+                    vec![lowered.ty.clone(), args[1].clone()],
+                );
+                let ty = self.supported(&ty, e.span)?;
+                lowered = expr(ty, e.span, ExprKind::Variant(0, vec![lowered]));
             }
         }
         Ok(lowered)
@@ -703,7 +823,12 @@ impl<'a> Lowerer<'a> {
             Ast::Name(name) => match self.lookup(name) {
                 Some(root) => uncell(self.read(root, e.span)).kind,
                 None if name == "None" && matches!(ty, Ty::Maybe(_)) => ExprKind::None,
-                None => return unsupported(e.span),
+                None => match self.info.resolved.get(&e.id) {
+                    Some(Resolved::Variant(_, variant)) => {
+                        self.variant(ty, variant, &[], e.span)?
+                    }
+                    _ => return unsupported(e.span),
+                },
             },
             Ast::This => match self.this {
                 Some(this) => ExprKind::Local(this),
@@ -733,6 +858,14 @@ impl<'a> Lowerer<'a> {
                 fields.sort_by_key(|(at, _)| *at);
                 ExprKind::Record(fields.into_iter().map(|(_, f)| f).collect())
             }
+            Ast::Field(..)
+                if matches!(self.info.resolved.get(&e.id), Some(Resolved::Variant(..))) =>
+            {
+                let Some(Resolved::Variant(_, variant)) = self.info.resolved.get(&e.id) else {
+                    unreachable!("a variant");
+                };
+                self.variant(ty, variant, &[], e.span)?
+            }
             Ast::Field(base, name) => {
                 let base = self.expr(base)?;
                 if shared_inner(&base.ty).is_some() && name == "value" {
@@ -754,9 +887,36 @@ impl<'a> Lowerer<'a> {
                 ExprKind::Index(Box::new(base), Box::new(self.expr(index)?))
             }
             Ast::SharedOf(x) => self.cell_of(x)?.kind,
+            Ast::Unary(ast::UnOp::Try, x) if self.info.plain_tries.contains(&e.id) => {
+                self.expr(x)?.kind
+            }
+            Ast::Unary(ast::UnOp::Try, x) => {
+                let x = self.expr(x)?;
+                self.unwrap_or_return(x, e.span)?.kind
+            }
             Ast::Unary(op, x) => ExprKind::Unary(*op, Box::new(self.expr(x)?)),
+            Ast::Match(subject, arms) => self.match_arms(subject, arms, ty, e.span)?,
+            Ast::Is(subject, pattern) => {
+                let subject = self.expr(subject)?;
+                let (bind, read) = self.subject(subject);
+                self.scopes.push(HashMap::new());
+                let mut conds = vec![bind];
+                let tested = self.pattern(pattern, read, &mut conds);
+                let scope = self.scopes.pop().expect("the pattern's scope");
+                tested?;
+                self.is_binds.extend(scope);
+                all(conds, e.span).kind
+            }
             Ast::Binary(BinOp::Coalesce, l, r) => {
                 let l = self.expr(l)?;
+                if is_result(&l.ty) {
+                    let (bind, read) = self.subject(l);
+                    let ok = self.variant_field(read.clone(), 0, 0);
+                    let test = expr(Ty::Bool, e.span, ExprKind::IsVariant(Box::new(read), 0));
+                    let r = self.expr(r)?;
+                    let pick = ExprKind::If(Box::new(test), Box::new(ok), Some(Box::new(r)));
+                    return Ok(ExprKind::Seq(vec![bind, expr(ty.clone(), e.span, pick)]));
+                }
                 if !matches!(l.ty, Ty::Maybe(_)) {
                     return unsupported(e.span);
                 }
@@ -764,6 +924,20 @@ impl<'a> Lowerer<'a> {
             }
             Ast::Binary(BinOp::Range, l, r) => ExprKind::Record(vec![self.expr(l)?, self.expr(r)?]),
             Ast::Binary(BinOp::RangeIncl, ..) => return unsupported(e.span),
+            Ast::Binary(BinOp::And, l, r) => {
+                let mark = self.is_binds.len();
+                let l = self.expr(l)?;
+                let r = self.with_is_binds(mark, |this| this.expr(r))?;
+                binary(BinOp::And, l, r)
+            }
+            Ast::Binary(BinOp::Or, l, r) => {
+                let mark = self.is_binds.len();
+                let l = self.expr(l)?;
+                self.is_binds.truncate(mark);
+                let r = self.expr(r)?;
+                self.is_binds.truncate(mark);
+                binary(BinOp::Or, l, r)
+            }
             Ast::Binary(op, l, r) => {
                 let (l, r) = (self.expr(l)?, self.expr(r)?);
                 binary(*op, l, r)
@@ -772,8 +946,10 @@ impl<'a> Lowerer<'a> {
             Ast::Method(recv, name, args) => self.method(e, recv, name, args)?,
             Ast::Block(stmts) => ExprKind::Block(self.block(stmts)?),
             Ast::If(cond, then, otherwise) => {
+                let mark = self.is_binds.len();
                 let cond = Box::new(self.expr(cond)?);
-                let then = self.expr(then)?;
+                let then = self.with_is_binds(mark, |this| this.expr(then))?;
+                self.is_binds.truncate(mark);
                 match otherwise {
                     Some(o) => ExprKind::If(cond, Box::new(then), Some(Box::new(self.expr(o)?))),
                     None if matches!(ty, Ty::Maybe(_)) => ExprKind::If(
@@ -788,7 +964,15 @@ impl<'a> Lowerer<'a> {
                 if *ty != Ty::Void {
                     return unsupported(e.span);
                 }
-                ExprKind::While(Box::new(self.expr(cond)?), Box::new(self.expr(body)?))
+                let mark = self.is_binds.len();
+                let cond = self.expr(cond)?;
+                let body = self.with_is_binds(mark, |this| this.expr(body))?;
+                self.is_binds.truncate(mark);
+                ExprKind::While(Box::new(cond), Box::new(body))
+            }
+            Ast::Loop(body) if *ty == Ty::Void || *ty == Ty::Never => {
+                let always = expr(Ty::Bool, e.span, ExprKind::Bool(true));
+                ExprKind::While(Box::new(always), Box::new(self.expr(body)?))
             }
             Ast::For(pattern, iter, body, false) => {
                 let PatternKind::Name(name) = &pattern.kind else {
@@ -882,6 +1066,9 @@ impl<'a> Lowerer<'a> {
         }
         match self.info.resolved.get(&e.id) {
             Some(Resolved::Construct(class)) => return self.construct(e, class, args),
+            Some(Resolved::Variant(_, variant)) => {
+                return self.variant(&self.ty(e.id), variant, args, e.span);
+            }
             Some(_) => return unsupported(callee.span),
             None => {}
         }
@@ -905,7 +1092,7 @@ impl<'a> Lowerer<'a> {
             let Some(Arg::Value(reason)) = reason.pop() else {
                 return unsupported(e.span);
             };
-            return Ok(ExprKind::Panic(Box::new(reason)));
+            return Ok(ExprKind::Panic(Panic::PanicCalled, Box::new(reason)));
         }
         if decl.body.is_none() {
             return self.external(e, decl, Vec::new(), args, &HashMap::new());
@@ -946,6 +1133,9 @@ impl<'a> Lowerer<'a> {
                 return Ok(self.sequenced_call(e, prelude, id, args));
             }
             Some(Resolved::Method(key)) => Some(key),
+            Some(Resolved::Variant(_, variant)) => {
+                return self.variant(&self.ty(e.id), variant, args, e.span);
+            }
             Some(_) => return unsupported(e.span),
             None => None,
         };
@@ -1007,6 +1197,49 @@ impl<'a> Lowerer<'a> {
                     expr(ty, e.span, ExprKind::ListOp(op, place, values)),
                 )
             }
+            (ty, "orPanic", _) if is_result(ty) => {
+                let Some(decl) = decl else {
+                    return unsupported(e.span);
+                };
+                let recv = deref(self.recv_value(recv)?);
+                let Some(Arg::Value(reason)) = self
+                    .args(&decl.params, args, &HashMap::new(), e.span)?
+                    .1
+                    .pop()
+                else {
+                    return unsupported(e.span);
+                };
+                let span = e.span;
+                let (bind, read) = self.subject(recv);
+                let (why, why_read) = self.subject(reason);
+                let err = self.variant_field(read.clone(), 1, 0);
+                let err = self.text(err)?;
+                let given = expr(Ty::Str, span, ExprKind::Unwrap(Box::new(why_read.clone())));
+                let joined = concat(vec![given, str_expr(": ", span), err.clone()], span);
+                let has_reason = expr(Ty::Bool, span, ExprKind::IsSome(Box::new(why_read)));
+                let text = expr(
+                    Ty::Str,
+                    span,
+                    ExprKind::If(Box::new(has_reason), Box::new(joined), Some(Box::new(err))),
+                );
+                let stop = expr(
+                    Ty::Never,
+                    span,
+                    ExprKind::Panic(Panic::OrPanicOnErr, Box::new(text)),
+                );
+                let failed = expr(
+                    Ty::Bool,
+                    span,
+                    ExprKind::IsVariant(Box::new(read.clone()), 1),
+                );
+                let check = expr(
+                    Ty::Void,
+                    span,
+                    ExprKind::If(Box::new(failed), Box::new(stop), None),
+                );
+                let ok = self.variant_field(read, 0, 0);
+                ExprKind::Seq(vec![bind, why, check, ok])
+            }
             (Ty::Maybe(inner), "orPanic", _) => {
                 let Some(decl) = decl else {
                     return unsupported(e.span);
@@ -1058,6 +1291,346 @@ impl<'a> Lowerer<'a> {
             .to_lowercase();
         let call = expr(self.ty(e.id), span, ExprKind::External(name, values));
         Ok(sequenced(prelude, call))
+    }
+
+    fn variant(
+        &mut self,
+        ty: &Ty,
+        name: &str,
+        args: &'a [ast::Arg],
+        span: Span,
+    ) -> Lowered<ExprKind> {
+        let Ty::Named(enum_name, _) = ty else {
+            return unsupported(span);
+        };
+        let Some(e) = self.enums.get(enum_name) else {
+            return unsupported(span);
+        };
+        let tag = (e.variants.iter().position(|v| v.name == name)).expect("a variant of its enum");
+        let names: Vec<String> = e.variants[tag]
+            .fields
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        let mut fields: Vec<Option<Expr>> = vec![None; names.len()];
+        for (k, arg) in args.iter().enumerate() {
+            let i = match &arg.name {
+                Some(n) => names.iter().position(|f| f == n),
+                None => Some(k),
+            };
+            match i {
+                Some(i) if i < fields.len() => fields[i] = Some(self.expr(&arg.value)?),
+                _ => return unsupported(span),
+            }
+        }
+        let Some(fields) = fields.into_iter().collect::<Option<Vec<Expr>>>() else {
+            return unsupported(span);
+        };
+        Ok(ExprKind::Variant(tag, fields))
+    }
+
+    fn variant_fields(&self, ty: &Ty, tag: usize) -> Vec<Ty> {
+        let Ty::Named(name, args) = ty else {
+            unreachable!("an enum is named");
+        };
+        let e = &self.enums[name];
+        let map = type_map(&e.params, args);
+        (e.variants[tag].fields.iter())
+            .map(|(_, f)| f.substitute(&map))
+            .collect()
+    }
+
+    fn variant_field(&self, subject: Expr, tag: usize, i: usize) -> Expr {
+        let ty = self.variant_fields(&subject.ty, tag)[i].clone();
+        let span = subject.span;
+        expr(ty, span, ExprKind::VariantField(Box::new(subject), tag, i))
+    }
+
+    fn tag_of(&self, ty: &Ty, name: &str) -> Option<usize> {
+        let Ty::Named(enum_name, _) = ty else {
+            return None;
+        };
+        let e = self.enums.get(enum_name)?;
+        e.variants.iter().position(|v| v.name == name)
+    }
+
+    fn subject(&mut self, value: Expr) -> (Expr, Expr) {
+        let at = self.local(value.ty.clone());
+        let (ty, span) = (value.ty.clone(), value.span);
+        let bind = expr(Ty::Void, span, ExprKind::Bind(at, Box::new(value)));
+        let bind = expr(
+            Ty::Bool,
+            span,
+            ExprKind::Seq(vec![bind, expr(Ty::Bool, span, ExprKind::Bool(true))]),
+        );
+        (bind, expr(ty, span, ExprKind::Local(at)))
+    }
+
+    fn unwrap_or_return(&mut self, value: Expr, span: Span) -> Lowered<Expr> {
+        let result = is_result(&value.ty);
+        if !result && !matches!(value.ty, Ty::Maybe(_)) {
+            return unsupported(span);
+        }
+        let (bind, read) = self.subject(value);
+        let (failed, unwrapped) = match result {
+            true => (
+                ExprKind::IsVariant(Box::new(read.clone()), 1),
+                self.variant_field(read.clone(), 0, 0),
+            ),
+            false => {
+                let some = expr(Ty::Bool, span, ExprKind::IsSome(Box::new(read.clone())));
+                let inner = elem_of_maybe(&read.ty);
+                (
+                    ExprKind::Unary(ast::UnOp::Not, Box::new(some)),
+                    expr(inner, span, ExprKind::Unwrap(Box::new(read.clone()))),
+                )
+            }
+        };
+        let exit = match (self.in_main, result) {
+            (true, true) => {
+                let err = self.variant_field(read, 1, 0);
+                ExprKind::Stop(Some(Box::new(self.text(err)?)))
+            }
+            (true, false) => ExprKind::Stop(None),
+            (false, true) => {
+                let err = self.variant_field(read, 1, 0);
+                let passed = expr(self.ret.clone(), span, ExprKind::Variant(1, vec![err]));
+                ExprKind::Return(Some(Box::new(passed)))
+            }
+            (false, false) => {
+                let none = expr(self.ret.clone(), span, ExprKind::None);
+                ExprKind::Return(Some(Box::new(none)))
+            }
+        };
+        let exit = expr(Ty::Never, span, exit);
+        let check = ExprKind::If(Box::new(expr(Ty::Bool, span, failed)), Box::new(exit), None);
+        let ty = unwrapped.ty.clone();
+        Ok(expr(
+            ty,
+            span,
+            ExprKind::Seq(vec![bind, expr(Ty::Void, span, check), unwrapped]),
+        ))
+    }
+
+    fn match_arms(
+        &mut self,
+        subject: &'a ast::Expr,
+        arms: &'a [ast::Arm],
+        ty: &Ty,
+        span: Span,
+    ) -> Lowered<ExprKind> {
+        let subject = self.expr(subject)?;
+        let (bind, read) = self.subject(subject);
+        let mut chain = expr(Ty::Never, span, ExprKind::Unreachable);
+        for arm in arms.iter().rev() {
+            self.scopes.push(HashMap::new());
+            let lowered = self.arm(arm, read.clone());
+            self.scopes.pop();
+            let (conds, body) = lowered?;
+            chain = match conds.is_empty() {
+                true => body,
+                false => {
+                    let test = Box::new(all(conds, span));
+                    expr(
+                        ty.clone(),
+                        span,
+                        ExprKind::If(test, Box::new(body), Some(Box::new(chain))),
+                    )
+                }
+            };
+        }
+        Ok(ExprKind::Seq(vec![bind, chain]))
+    }
+
+    fn arm(&mut self, arm: &'a ast::Arm, subject: Expr) -> Lowered<(Vec<Expr>, Expr)> {
+        let mut conds = Vec::new();
+        self.pattern(&arm.pattern, subject, &mut conds)?;
+        if let Some(guard) = &arm.guard {
+            conds.push(self.expr(guard)?);
+        }
+        Ok((conds, self.expr(&arm.body)?))
+    }
+
+    fn pattern(
+        &mut self,
+        pat: &'a ast::Pattern,
+        subject: Expr,
+        conds: &mut Vec<Expr>,
+    ) -> Lowered<()> {
+        let span = pat.span;
+        let test = |kind| expr(Ty::Bool, span, kind);
+        match &pat.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Name(name) if self.info.variant_patterns.contains(&pat.id) => {
+                let kind = match &subject.ty {
+                    Ty::Maybe(_) => {
+                        let some = test(ExprKind::IsSome(Box::new(subject)));
+                        ExprKind::Unary(ast::UnOp::Not, Box::new(some))
+                    }
+                    ty => match self.tag_of(ty, name.as_str()) {
+                        Some(tag) => ExprKind::IsVariant(Box::new(subject), tag),
+                        None => return unsupported(span),
+                    },
+                };
+                conds.push(test(kind));
+            }
+            PatternKind::Name(name) => {
+                let at = self.local(subject.ty.clone());
+                (self.scopes.last_mut().expect("a scope")).insert(name.as_str(), Root::Local(at));
+                let bind = expr(Ty::Void, span, ExprKind::Bind(at, Box::new(subject)));
+                conds.push(test(ExprKind::Seq(vec![bind, test(ExprKind::Bool(true))])));
+            }
+            PatternKind::Literal(lit) => {
+                let lit = self.expr(lit)?;
+                conds.push(test(binary(BinOp::Eq, subject, lit)));
+            }
+            PatternKind::Range(lo, hi, inclusive) => {
+                let (lo, hi) = (self.expr(lo)?, self.expr(hi)?);
+                let upper = if *inclusive { BinOp::Le } else { BinOp::Lt };
+                conds.push(test(binary(BinOp::Ge, subject.clone(), lo)));
+                conds.push(test(binary(upper, subject, hi)));
+            }
+            PatternKind::Variant(_, name, args) => match subject.ty.clone() {
+                Ty::Maybe(inner) if name == "Some" => {
+                    conds.push(test(ExprKind::IsSome(Box::new(subject.clone()))));
+                    let inner = expr(*inner, span, ExprKind::Unwrap(Box::new(subject)));
+                    self.pattern(&args[0], inner, conds)?;
+                }
+                ty if self.tag_of(&ty, name.as_str()).is_some() => {
+                    let tag = self.tag_of(&ty, name.as_str()).expect("a variant");
+                    conds.push(test(ExprKind::IsVariant(Box::new(subject.clone()), tag)));
+                    for (i, arg) in args.iter().enumerate() {
+                        let field = self.variant_field(subject.clone(), tag, i);
+                        self.pattern(arg, field, conds)?;
+                    }
+                }
+                ty @ Ty::Named(..) if self.class_fields(&ty).is_some() => {
+                    self.fields_pattern(args, subject, conds)?;
+                }
+                _ => return unsupported(span),
+            },
+            PatternKind::Record(items) => self.fields_pattern(items, subject, conds)?,
+            PatternKind::List(items) => self.list_pattern(items, subject, conds)?,
+            PatternKind::Or(alternatives) => {
+                let mut any = Vec::new();
+                for alt in alternatives {
+                    let mut alt_conds = Vec::new();
+                    let bound = self.scopes.last().map_or(0, HashMap::len);
+                    self.pattern(alt, subject.clone(), &mut alt_conds)?;
+                    if self.scopes.last().map_or(0, HashMap::len) != bound {
+                        return unsupported(span);
+                    }
+                    any.push(all(alt_conds, span));
+                }
+                let first = any.remove(0);
+                let either = any.into_iter().fold(first, |acc, alt| {
+                    test(ExprKind::Binary(BinOp::Or, Box::new(acc), Box::new(alt)))
+                });
+                conds.push(either);
+            }
+            PatternKind::Rest(_) => return unsupported(span),
+        }
+        Ok(())
+    }
+
+    fn class_fields(&self, ty: &Ty) -> Option<Vec<Ty>> {
+        match ty {
+            Ty::Record(_, fields) => Some(fields.clone()),
+            Ty::Named(name, args) => {
+                let class = self.classes.get(name)?;
+                let map = type_map(&class.params, args);
+                Some(
+                    class
+                        .fields
+                        .iter()
+                        .map(|(_, f)| f.substitute(&map))
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn fields_pattern(
+        &mut self,
+        items: &'a [ast::Pattern],
+        subject: Expr,
+        conds: &mut Vec<Expr>,
+    ) -> Lowered<()> {
+        let Some(fields) = self.class_fields(&subject.ty) else {
+            return unsupported(subject.span);
+        };
+        if items.len() != fields.len() {
+            return unsupported(subject.span);
+        }
+        for (i, (item, ty)) in items.iter().zip(fields).enumerate() {
+            let span = item.span;
+            let field = uncell(expr(
+                ty,
+                span,
+                ExprKind::Field(Box::new(subject.clone()), i),
+            ));
+            self.pattern(item, field, conds)?;
+        }
+        Ok(())
+    }
+
+    fn list_pattern(
+        &mut self,
+        items: &'a [ast::Pattern],
+        subject: Expr,
+        conds: &mut Vec<Expr>,
+    ) -> Lowered<()> {
+        let span = subject.span;
+        let Some(elem) = list_elem(&subject.ty).cloned() else {
+            return unsupported(span);
+        };
+        let rest = items
+            .iter()
+            .position(|p| matches!(p.kind, PatternKind::Rest(_)));
+        let before = rest.unwrap_or(items.len());
+        let after = rest.map_or(0, |k| items.len() - k - 1);
+        let int = |n: usize| expr(Ty::Int, span, ExprKind::Int(n as i64));
+        let length = expr(Ty::Int, span, ExprKind::Length(Box::new(subject.clone())));
+        let op = if rest.is_some() { BinOp::Ge } else { BinOp::Eq };
+        conds.push(expr(
+            Ty::Bool,
+            span,
+            binary(op, length.clone(), int(before + after)),
+        ));
+        for (i, item) in items.iter().enumerate() {
+            let index = match rest {
+                Some(k) if i == k => {
+                    let PatternKind::Rest(name) = &item.kind else {
+                        unreachable!("the rest pattern");
+                    };
+                    if name != "_" {
+                        let slice = ExprKind::Slice(Box::new(subject.clone()), before, after);
+                        let slice = expr(subject.ty.clone(), span, slice);
+                        let at = self.local(subject.ty.clone());
+                        (self.scopes.last_mut().expect("a scope"))
+                            .insert(name.as_str(), Root::Local(at));
+                        let bind = expr(Ty::Void, span, ExprKind::Bind(at, Box::new(slice)));
+                        let yes = expr(Ty::Bool, span, ExprKind::Bool(true));
+                        conds.push(expr(Ty::Bool, span, ExprKind::Seq(vec![bind, yes])));
+                    }
+                    continue;
+                }
+                Some(_) if i > before => expr(
+                    Ty::Int,
+                    span,
+                    binary(BinOp::Sub, length.clone(), int(items.len() - i)),
+                ),
+                _ => int(i),
+            };
+            let item_expr = expr(
+                elem.clone(),
+                span,
+                ExprKind::Index(Box::new(subject.clone()), Box::new(index)),
+            );
+            self.pattern(item, item_expr, conds)?;
+        }
+        Ok(())
     }
 
     fn construct(

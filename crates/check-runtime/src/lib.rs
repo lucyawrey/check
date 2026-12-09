@@ -1,6 +1,8 @@
 #[cfg(feature = "exports")]
 mod wasm;
 
+pub const STOP: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panic {
     IntegerOverflow,
@@ -11,10 +13,11 @@ pub enum Panic {
     OrPanicOnNone,
     PanicCalled,
     RoundOutOfRange,
+    OrPanicOnErr,
 }
 
 impl Panic {
-    pub const ALL: [Panic; 8] = [
+    pub const ALL: [Panic; 9] = [
         Panic::IntegerOverflow,
         Panic::DivisionByZero,
         Panic::NegativeExponent,
@@ -23,6 +26,7 @@ impl Panic {
         Panic::OrPanicOnNone,
         Panic::PanicCalled,
         Panic::RoundOutOfRange,
+        Panic::OrPanicOnErr,
     ];
 }
 

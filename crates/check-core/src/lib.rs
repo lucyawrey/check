@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 
 use copy::Text;
-use diag::{Code, Diagnostic, Severity, Sources};
+use diag::{Code, Diagnostic, Severity, Sources, Span};
 use modules::{Loaded, MemFiles};
 
 pub use modules::Files;
@@ -153,15 +153,7 @@ pub fn run_program(
     } else {
         match interp::run(&program, &library, &info, input, output) {
             Ok(None) => (Outcome::Finished, None),
-            Ok(Some((span, err))) => {
-                let (path, line, col, _) = sources.locate(span.start);
-                let err = err.map(|e| format!(": {e}")).unwrap_or_default();
-                let text = format!(
-                    "{}{err} at {path}:{line}:{col}\n",
-                    Code::try_stopped.message()
-                );
-                (Outcome::Stopped, Some(text))
-            }
+            Ok(Some((span, err))) => (Outcome::Stopped, Some(stop_text(span, err, &sources))),
             Err(p) => (Outcome::Panicked(p.code), Some(panic_text(&p, &sources))),
         }
     };
@@ -171,6 +163,15 @@ pub fn run_program(
         panic_text,
         sources,
     }
+}
+
+pub fn stop_text(span: Span, err: Option<String>, sources: &Sources) -> String {
+    let (path, line, col, _) = sources.locate(span.start);
+    let err = err.map(|e| format!(": {e}")).unwrap_or_default();
+    format!(
+        "{}{err} at {path}:{line}:{col}\n",
+        Code::try_stopped.message()
+    )
 }
 
 pub fn panic_text(p: &interp::Panic, sources: &Sources) -> String {

@@ -344,7 +344,7 @@ pub const SHARED: &str = "Shared";
 const KEY: &str = "check.std.Key";
 const ANY_GLOBAL: &str = "*";
 pub(crate) const THIS: &str = "This";
-pub(crate) const RESULT: &str = "check.std.Result";
+pub const RESULT: &str = "check.std.Result";
 pub(crate) const PRINTABLE: &str = "check.std.Printable";
 pub(crate) const EQ: &str = "check.std.Eq";
 pub(crate) const ORDERING: &str = "check.std.Ordering";
@@ -1850,6 +1850,7 @@ impl Checker<'_> {
     fn stmt(&mut self, stmt: &Stmt) -> Ty {
         match stmt {
             Stmt::Let {
+                id,
                 keyword,
                 name,
                 span,
@@ -1857,7 +1858,6 @@ impl Checker<'_> {
                 is_shared,
                 ty,
                 value,
-                ..
             } => {
                 if *is_var && !is_shared {
                     self.var_keywords.insert(span.start, *keyword);
@@ -1868,6 +1868,7 @@ impl Checker<'_> {
                         self.error(Code::top_level_without_value, *span);
                     }
                     let ty = declared.unwrap_or_else(|| self.subst.fresh());
+                    self.info.types.insert(*id, ty.clone());
                     self.flow.maybe_unset.insert(*span);
                     self.flow.maybe_set.remove(span);
                     self.without_value.insert(*span, self.loops.len());

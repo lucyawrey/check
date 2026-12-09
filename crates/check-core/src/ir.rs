@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+pub use check_runtime::Panic;
+
 use crate::ast::{BinOp, UnOp};
 use crate::diag::Span;
 use crate::types::Ty;
@@ -15,6 +17,17 @@ pub struct Program {
     pub globals: Vec<Ty>,
     pub main: FuncId,
     pub classes: HashMap<String, Class>,
+    pub enums: HashMap<String, Enum>,
+}
+
+pub struct Enum {
+    pub params: Vec<String>,
+    pub variants: Vec<Variant>,
+}
+
+pub struct Variant {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
 }
 
 pub struct Class {
@@ -115,8 +128,19 @@ pub enum ExprKind {
     None,
     Coalesce(Box<Expr>, Box<Expr>),
     OrPanic(Box<Expr>, Box<Expr>),
-    Panic(Box<Expr>),
+    Panic(Panic, Box<Expr>),
+    Stop(Option<Box<Expr>>),
     Same(Box<Expr>, Box<Expr>),
+    Variant(usize, Vec<Expr>),
+    IsVariant(Box<Expr>, usize),
+    VariantField(Box<Expr>, usize, usize),
+    IsSome(Box<Expr>),
+    Unwrap(Box<Expr>),
+    Bind(LocalId, Box<Expr>),
+    Declare(LocalId),
+    Seq(Vec<Expr>),
+    Slice(Box<Expr>, usize, usize),
+    Unreachable,
     Record(Vec<Expr>),
     Field(Box<Expr>, usize),
     List(Vec<Expr>),
