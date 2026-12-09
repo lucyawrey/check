@@ -355,6 +355,11 @@ fn settled(ty: Ty) -> Ty {
     }
 }
 
+enum Given<'a> {
+    Ast(&'a ast::Expr),
+    Value(Expr),
+}
+
 fn is_dyn(ty: &Ty) -> bool {
     matches!(ty, Ty::Named(n, _) if n == DYN)
 }
@@ -400,9 +405,10 @@ impl<'a> Lowerer<'a> {
         }
         let mut scope = HashMap::new();
         for (param, ty) in decl.params.iter().zip(&params) {
-            if param.is_rest {
-                return unsupported(param.span);
-            }
+            let ty = match param.is_rest {
+                true => &Ty::list(ty.clone()),
+                false => ty,
+            };
             let ty = self.supported(ty, param.span)?;
             let ty = match param.is_shared {
                 true => self.supported(&cell(ty), param.span)?,
@@ -514,9 +520,15 @@ impl<'a> Lowerer<'a> {
         };
         let fields: Vec<(String, Ty)> = (shape.variants[0].1.iter())
             .zip(&decl.fields)
-            .map(|(f, d)| match d.is_shared {
-                true => (f.name.clone(), cell(f.ty.clone())),
-                false => (f.name.clone(), f.ty.clone()),
+            .map(|(f, d)| {
+                let ty = match d.is_rest {
+                    true => Ty::list(f.ty.clone()),
+                    false => f.ty.clone(),
+                };
+                match d.is_shared {
+                    true => (f.name.clone(), cell(ty)),
+                    false => (f.name.clone(), ty),
+                }
             })
             .collect();
         if !fields
@@ -1031,9 +1043,16 @@ impl<'a> Lowerer<'a> {
     fn place(&mut self, e: &'a ast::Expr) -> Lowered<Place> {
         let is_const = matches!(self.info.resolved.get(&e.id), Some(Resolved::Const(_)));
         match &e.kind {
-            _ if is_const => self.temp_place(e),
+            _ if is_const => {
+                let value = self.expr(e)?;
+                self.temp_place(value)
+            }
             Ast::Name(name) => match self.lookup(name) {
                 Some(root) => Ok(uncell_place(self.root_place(root))),
+                None if self.consts.contains_key(name.as_str()) => {
+                    let value = self.const_read(name, e.span)?;
+                    self.temp_place(value)
+                }
                 None => unsupported(e.span),
             },
             Ast::This => match self.this {
@@ -1066,14 +1085,16 @@ impl<'a> Lowerer<'a> {
                 place.steps.push(step);
                 Ok(place)
             }
-            _ => self.temp_place(e),
+            _ => {
+                let value = self.expr(e)?;
+                self.temp_place(value)
+            }
         }
     }
 
-    fn temp_place(&mut self, e: &'a ast::Expr) -> Lowered<Place> {
-        let value = self.expr(e)?;
+    fn temp_place(&mut self, value: Expr) -> Lowered<Place> {
         if !self.is_shared(&value.ty) {
-            return unsupported(e.span);
+            return unsupported(value.span);
         }
         let at = self.local(value.ty.clone());
         let span = value.span;
@@ -1264,6 +1285,9 @@ impl<'a> Lowerer<'a> {
                 let test = expr(Ty::Bool, e.span, ExprKind::Seq(vec![bind, is_some]));
                 let none = expr(ty.clone(), e.span, ExprKind::None);
                 ExprKind::If(Box::new(test), Box::new(got), Some(Box::new(none)))
+            }
+            Ast::Record(args) if matches!(args.first(), Some(a) if matches!(a.value.kind, Ast::Spread(_))) => {
+                self.record_copy(args, ty, e.span)?
             }
             Ast::Record(args) => {
                 let names = match ty {
@@ -1576,7 +1600,8 @@ impl<'a> Lowerer<'a> {
             };
         };
         if decl.name == "check.std.panic" {
-            let (_, mut reason) = self.args(&decl.params, args, &HashMap::new(), e.span)?;
+            let params = self.params_of(decl, &HashMap::new());
+            let (_, mut reason) = self.args(params, args, &HashMap::new(), e.span)?;
             let Some(Arg::Value(reason)) = reason.pop() else {
                 return unsupported(e.span);
             };
@@ -1586,7 +1611,8 @@ impl<'a> Lowerer<'a> {
             return self.external(e, decl, Vec::new(), args, &HashMap::new());
         }
         let (id, type_args) = self.func_id(decl, e.id, None, callee.span)?;
-        let (prelude, args) = self.args(&decl.params, args, &type_args, e.span)?;
+        let params = self.params_of(decl, &type_args);
+        let (prelude, args) = self.args(params, args, &type_args, e.span)?;
         Ok(self.sequenced_call(e, prelude, id, args))
     }
 
@@ -1758,7 +1784,8 @@ impl<'a> Lowerer<'a> {
                     return self.external(e, decl, Vec::new(), args, &HashMap::new());
                 }
                 let (id, type_args) = self.func_id(decl, e.id, None, e.span)?;
-                let (prelude, args) = self.args(&decl.params, args, &type_args, e.span)?;
+                let params = self.params_of(decl, &type_args);
+                let (prelude, args) = self.args(params, args, &type_args, e.span)?;
                 return Ok(self.sequenced_call(e, prelude, id, args));
             }
             Some(Resolved::Method(key)) => Some(key),
@@ -1803,7 +1830,8 @@ impl<'a> Lowerer<'a> {
         };
         let lets = std::mem::take(&mut self.place_lets);
         let (id, type_args) = self.func_id(decl, e.id, Some(this_ty), e.span)?;
-        let (mut prelude, rest) = self.args(&decl.params, args, &type_args, e.span)?;
+        let params = self.params_of(decl, &type_args);
+        let (mut prelude, rest) = self.args(params, args, &type_args, e.span)?;
         prelude.splice(0..0, lets);
         let mut lowered = vec![this];
         lowered.extend(rest);
@@ -1822,7 +1850,8 @@ impl<'a> Lowerer<'a> {
             return unsupported(e.span);
         };
         let this = deref(self.recv_value(recv)?);
-        let (prelude, rest) = self.args(&decl.params, args, &HashMap::new(), e.span)?;
+        let params = self.params_of(decl, &HashMap::new());
+        let (prelude, rest) = self.args(params, args, &HashMap::new(), e.span)?;
         let mut params = Vec::new();
         for arg in &rest {
             match arg {
@@ -2803,7 +2832,12 @@ impl<'a> Lowerer<'a> {
                 };
                 let recv = deref(self.recv_value(recv)?);
                 let Some(Arg::Value(reason)) = self
-                    .args(&decl.params, args, &HashMap::new(), e.span)?
+                    .args(
+                        self.params_of(decl, &HashMap::new()),
+                        args,
+                        &HashMap::new(),
+                        e.span,
+                    )?
                     .1
                     .pop()
                 else {
@@ -2846,7 +2880,8 @@ impl<'a> Lowerer<'a> {
                 };
                 let map = HashMap::from([("T".to_string(), (**inner).clone())]);
                 let recv = deref(self.recv_value(recv)?);
-                let Some(Arg::Value(reason)) = self.args(&decl.params, args, &map, e.span)?.1.pop()
+                let params = self.params_of(decl, &map);
+                let Some(Arg::Value(reason)) = self.args(params, args, &map, e.span)?.1.pop()
                 else {
                     return unsupported(e.span);
                 };
@@ -2877,7 +2912,8 @@ impl<'a> Lowerer<'a> {
         type_args: &HashMap<String, Ty>,
     ) -> Lowered<ExprKind> {
         let span = e.span;
-        let (prelude, args) = self.args(&decl.params, args, type_args, span)?;
+        let params = self.params_of(decl, type_args);
+        let (prelude, args) = self.args(params, args, type_args, span)?;
         for arg in args {
             match arg {
                 Arg::Value(v) => values.push(v),
@@ -3165,17 +3201,28 @@ impl<'a> Lowerer<'a> {
         let Some(fields) = self.class_fields(&subject.ty) else {
             return unsupported(subject.span);
         };
-        if items.len() != fields.len() {
+        let rest = match &subject.ty {
+            Ty::Named(name, _) => (self.class_decls.get(name.as_str()))
+                .and_then(|decl| decl.fields.iter().position(|f| f.is_rest)),
+            _ => None,
+        };
+        let fixed = rest.unwrap_or(fields.len());
+        if items.len() < fixed || (rest.is_none() && items.len() != fields.len()) {
             return unsupported(subject.span);
         }
-        for (i, (item, ty)) in items.iter().zip(fields).enumerate() {
-            let span = item.span;
-            let field = uncell(expr(
+        let field = |i: usize, ty: Ty| {
+            let span = subject.span;
+            uncell(expr(
                 ty,
                 span,
                 ExprKind::Field(Box::new(subject.clone()), i),
-            ));
-            self.pattern(item, field, conds)?;
+            ))
+        };
+        for (i, (item, ty)) in items.iter().zip(&fields).take(fixed).enumerate() {
+            self.pattern(item, field(i, ty.clone()), conds)?;
+        }
+        if let Some(r) = rest {
+            self.list_pattern(&items[r..], field(r, fields[r].clone()), conds)?;
         }
         Ok(())
     }
@@ -3251,7 +3298,10 @@ impl<'a> Lowerer<'a> {
         let decl = self.class_decls[class];
         let map = type_map(&self.classes[class].params, type_args);
         let mut fields = Vec::new();
-        let (prelude, args) = self.args(&decl.fields, args, &map, e.span)?;
+        let tys = (self.classes[class].fields.iter())
+            .map(|(_, f)| f.substitute(&map))
+            .collect();
+        let (prelude, args) = self.args((&decl.fields, tys), args, &map, e.span)?;
         for arg in args {
             match arg {
                 Arg::Value(v) => fields.push(v),
@@ -3260,6 +3310,53 @@ impl<'a> Lowerer<'a> {
         }
         let record = expr(ty.clone(), e.span, ExprKind::Record(fields));
         Ok(sequenced(prelude, self.initialized(record, decl, e.span)?))
+    }
+
+    fn record_copy(&mut self, args: &'a [ast::Arg], ty: &Ty, span: Span) -> Lowered<ExprKind> {
+        let Ast::Spread(original) = &args[0].value.kind else {
+            unreachable!("a copy starts with a spread");
+        };
+        let (names, fields, decl): (Vec<String>, Vec<Ty>, _) = match ty {
+            Ty::Record(names, fields) => (names.clone(), fields.clone(), None),
+            Ty::Named(n, type_args) if self.class_decls.contains_key(n.as_str()) => {
+                let class = &self.classes[n];
+                let map = type_map(&class.params, type_args);
+                let (names, fields) = (class.fields.iter())
+                    .map(|(name, f)| (name.clone(), f.substitute(&map)))
+                    .unzip();
+                (names, fields, Some(self.class_decls[n.as_str()]))
+            }
+            _ => return unsupported(span),
+        };
+        let original = self.expr(original)?;
+        let (bind, read) = self.subject(original);
+        let mut items = vec![bind];
+        let mut changed = HashMap::new();
+        for arg in &args[1..] {
+            let Some(name) = &arg.name else {
+                return unsupported(span);
+            };
+            let i = names.iter().position(|n| n == name).expect("a known field");
+            let value = match decl {
+                Some(decl) => self.arg_value(&decl.fields[i], &arg.value)?,
+                None => self.expr(&arg.value)?,
+            };
+            let (bind, value) = self.subject(value);
+            items.push(bind);
+            changed.insert(i, value);
+        }
+        let values = (fields.into_iter().enumerate())
+            .map(|(i, f)| match changed.remove(&i) {
+                Some(value) => value,
+                None => expr(f, span, ExprKind::Field(Box::new(read.clone()), i)),
+            })
+            .collect();
+        let record = expr(ty.clone(), span, ExprKind::Record(values));
+        items.push(match decl {
+            Some(decl) => self.initialized(record, decl, span)?,
+            None => record,
+        });
+        Ok(ExprKind::Seq(items))
     }
 
     fn initialized(&mut self, record: Expr, decl: &'a ClassDecl, span: Span) -> Lowered<Expr> {
@@ -3283,56 +3380,80 @@ impl<'a> Lowerer<'a> {
 
     fn args(
         &mut self,
-        params: &'a [Param],
+        (params, tys): (&'a [Param], Vec<Ty>),
         args: &'a [ast::Arg],
         type_args: &HashMap<String, Ty>,
         span: Span,
     ) -> Lowered<(Vec<Expr>, Vec<Arg>)> {
-        let mut given: Vec<Option<&'a ast::Expr>> = vec![None; params.len()];
-        let mut order = Vec::new();
-        let mut positional = (0..params.len()).filter(|&i| !params[i].is_private);
+        let mut prelude = Vec::new();
+        let mut flat: Vec<(Option<String>, Given<'a>)> = Vec::new();
         for arg in args {
-            let i = match &arg.name {
-                Some(name) => params.iter().position(|p| p.name == *name),
-                None => positional.next(),
+            let Ast::Spread(inner) = &arg.value.kind else {
+                flat.push((arg.name.clone(), Given::Ast(&arg.value)));
+                continue;
             };
-            match i {
-                Some(i) if !params[i].is_rest => {
-                    given[i] = Some(&arg.value);
-                    order.push(i);
-                }
-                _ => return unsupported(span),
+            let value = self.expr(inner)?;
+            let Ty::Record(names, fields) = value.ty.clone() else {
+                return unsupported(span);
+            };
+            let at = self.local(value.ty.clone());
+            let record = expr(value.ty.clone(), value.span, ExprKind::Local(at));
+            prelude.push(expr(
+                Ty::Void,
+                value.span,
+                ExprKind::Let(at, Box::new(value)),
+            ));
+            for (i, f) in fields.into_iter().enumerate() {
+                let field = expr(f, record.span, ExprKind::Field(Box::new(record.clone()), i));
+                flat.push((names.get(i).cloned(), Given::Value(field)));
             }
         }
-        let mut prelude = Vec::new();
+        let mut given: Vec<Option<Given<'a>>> = params.iter().map(|_| None).collect();
+        let mut rest = Vec::new();
+        let mut order = Vec::new();
+        let rest_at = params.iter().position(|p| p.is_rest);
+        let mut positional =
+            (0..params.len()).filter(|&i| !params[i].is_private && !params[i].is_rest);
+        for (name, value) in flat {
+            let i = match &name {
+                Some(name) => params.iter().position(|p| p.name == *name),
+                None => positional.next().or(rest_at),
+            };
+            match i {
+                Some(i) if params[i].is_rest => rest.push(value),
+                Some(i) => {
+                    given[i] = Some(value);
+                    order.push(i);
+                }
+                None => return unsupported(span),
+            }
+        }
         let mut early: Vec<Option<Arg>> = vec![None; params.len()];
         if order.windows(2).any(|w| w[0] > w[1]) {
             for i in order {
-                let value = given[i].expect("a given argument");
-                if self.info.ref_args.contains_key(&value.id) {
-                    let mut place = self.place(value)?;
-                    for (step, _) in &mut place.steps {
-                        if let Step::Index(index) = step {
-                            let at = self.local(Ty::Int);
-                            let read = expr(Ty::Int, index.span, ExprKind::Local(at));
-                            let index = std::mem::replace(index, read);
-                            prelude.push(expr(
-                                Ty::Void,
-                                index.span,
-                                ExprKind::Let(at, Box::new(index)),
-                            ));
+                let value = given[i].take().expect("a given argument");
+                let value = match self.given_arg(&params[i], value)? {
+                    Arg::Value(value) => value,
+                    Arg::Ref(mut place) => {
+                        for (step, _) in &mut place.steps {
+                            if let Step::Index(index) = step {
+                                let at = self.local(Ty::Int);
+                                let read = expr(Ty::Int, index.span, ExprKind::Local(at));
+                                let index = std::mem::replace(index, read);
+                                prelude.push(expr(
+                                    Ty::Void,
+                                    index.span,
+                                    ExprKind::Let(at, Box::new(index)),
+                                ));
+                            }
                         }
+                        early[i] = Some(Arg::Ref(place));
+                        continue;
                     }
-                    early[i] = Some(Arg::Ref(place));
-                    continue;
-                }
-                let value = self.arg_value(&params[i], value)?;
+                };
                 let at = self.local(value.ty.clone());
-                early[i] = Some(Arg::Value(expr(
-                    value.ty.clone(),
-                    value.span,
-                    ExprKind::Local(at),
-                )));
+                let read = expr(value.ty.clone(), value.span, ExprKind::Local(at));
+                early[i] = Some(Arg::Value(read));
                 prelude.push(expr(
                     Ty::Void,
                     value.span,
@@ -3344,10 +3465,18 @@ impl<'a> Lowerer<'a> {
         for ((param, value), early) in params.iter().zip(given).zip(early) {
             lowered.push(match (value, early) {
                 (_, Some(early)) => early,
-                (Some(value), None) if self.info.ref_args.contains_key(&value.id) => {
-                    Arg::Ref(self.place(value)?)
+                (Some(value), None) => self.given_arg(param, value)?,
+                (None, _) if param.is_rest => {
+                    let ty = tys[lowered.len()].clone();
+                    let mut values = Vec::new();
+                    for value in std::mem::take(&mut rest) {
+                        match self.given_arg(param, value)? {
+                            Arg::Value(v) => values.push(v),
+                            Arg::Ref(_) => return unsupported(span),
+                        }
+                    }
+                    Arg::Value(expr(ty, span, ExprKind::List(values)))
                 }
-                (Some(value), None) => Arg::Value(self.arg_value(param, value)?),
                 (None, _) => match &param.default {
                     Some(default) if param.is_shared => {
                         let value = self.default(default, type_args)?;
@@ -3359,6 +3488,34 @@ impl<'a> Lowerer<'a> {
             });
         }
         Ok((prelude, lowered))
+    }
+
+    fn params_of(
+        &self,
+        decl: &'a FuncDecl,
+        type_args: &HashMap<String, Ty>,
+    ) -> (&'a [Param], Vec<Ty>) {
+        let tys = match self.info.types.get(&decl.id) {
+            Some(Ty::Func(params, _)) => (params.iter().zip(&decl.params))
+                .map(|(ty, p)| match p.is_rest {
+                    true => Ty::list(ty.substitute(type_args)),
+                    false => ty.substitute(type_args),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        (&decl.params, tys)
+    }
+
+    fn given_arg(&mut self, param: &Param, value: Given<'a>) -> Lowered<Arg> {
+        match value {
+            Given::Value(v) if param.is_shared => Ok(Arg::Value(self.boxed_cell(v))),
+            Given::Value(v) => Ok(Arg::Value(v)),
+            Given::Ast(value) if self.info.ref_args.contains_key(&value.id) => {
+                Ok(Arg::Ref(self.place(value)?))
+            }
+            Given::Ast(value) => Ok(Arg::Value(self.arg_value(param, value)?)),
+        }
     }
 
     fn arg_value(&mut self, param: &Param, value: &'a ast::Expr) -> Lowered<Expr> {

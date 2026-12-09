@@ -728,3 +728,15 @@ fn ranges_as_values_and_maybe_conversions_behave_the_same() {
          var m = [=]\nprint(m)\nfunc size(m: Map<String, List<Int>>) -> Int? { try m[\"a\"].length() }\nprint(size([=]))",
     );
 }
+
+#[test]
+fn spreads_rest_parameters_and_copies_behave_the_same() {
+    same(
+        "class Point(x: Int, y: Int = 0)\nclass Polygon(name: String, ...points: List<Point>)\n\
+         func sum(first: Int, ...more: List<Int>) -> Int { first + more.length() }\n\
+         print(sum(...(1, 2, 3)))\nprint(sum(4))\nprint(Point(...(y = 2, x = 1)))\n\
+         let tri = Polygon(\"tri\", (0, 0), (1, 0), (0, 1))\n\
+         print(match tri { Polygon(_, first, ...rest) => \"{first.x} {rest.length()}\", Polygon(name) => name })\n\
+         let p = (x = 1, y = 2)\nprint((...p, y = 5))",
+    );
+}
