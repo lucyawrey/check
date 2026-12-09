@@ -195,3 +195,13 @@ pub extern "C" fn check_float_compare(a: f64, b: f64, _: u32) -> i64 {
 pub extern "C" fn check_string_compare(a: Str, b: Str, _: u32) -> i64 {
     order(a.bytes().cmp(b.bytes()))
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_tag_is(tag: Str, enum_name: Str, variant: Str, _at: u32) -> bool {
+    let short = |n: &str| n.rsplit('.').next().unwrap_or(n).to_string();
+    let (qualifier, name) = match tag.text().rsplit_once('.') {
+        Some((q, n)) => (Some(q), n),
+        None => (None, tag.text()),
+    };
+    name == variant.text() && qualifier.is_none_or(|q| short(q) == enum_name.text())
+}

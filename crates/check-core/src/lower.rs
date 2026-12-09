@@ -4,7 +4,7 @@ use crate::ast::{
     self, BinOp, ClassDecl, ExprKind as Ast, FuncDecl, NodeId, Param, PatternKind, Stmt, StrSeg,
 };
 use crate::checker::{
-    DYN, EQ, Info, MAP, MAYBE, ORDERING, PRINTABLE, RESULT, Resolved, SET, SHARED,
+    DYN, EQ, Info, MAP, MAYBE, ORDERING, PRINTABLE, RESULT, Resolved, SET, SHAPE_ERROR, SHARED,
 };
 use crate::diag::{Code, Diagnostic, Span};
 use crate::ir::{
@@ -51,6 +51,7 @@ struct Lowerer<'a> {
     getters: HashMap<String, (FuncId, GlobalId)>,
     const_queue: Vec<String>,
     unwrapped: HashMap<NodeId, Expr>,
+    decode_queue: Vec<(FuncId, Ty)>,
 }
 
 pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program> {
@@ -116,6 +117,7 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         getters: HashMap::new(),
         const_queue: Vec::new(),
         unwrapped: HashMap::new(),
+        decode_queue: Vec::new(),
     };
     consts.sort_by(|a, b| a.0.cmp(&b.0));
     let order: Vec<String> = consts.iter().chain(&data).map(|(k, _)| k.clone()).collect();
@@ -146,6 +148,13 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         funcs.resize_with(lowerer.ids.len() + 1, || None);
         for (id, func) in lowerer.lambdas.drain(..) {
             funcs[id] = Some(func);
+        }
+        if let Some((id, ty)) = lowerer.decode_queue.pop() {
+            lowerer.scopes = vec![globals.clone()];
+            let func = lowerer.decoder(&ty)?;
+            funcs.resize_with(lowerer.ids.len() + 1, || None);
+            funcs[id] = Some(func);
+            continue;
         }
         if let Some(key) = lowerer.const_queue.pop() {
             lowerer.scopes = vec![globals.clone()];
@@ -1185,6 +1194,28 @@ impl<'a> Lowerer<'a> {
                     .map(|item| self.expr(item))
                     .collect::<Lowered<_>>()?,
             ),
+            Ast::As(value, _, is_result) => {
+                let target = self.info.casts[&e.id].substitute(&self.type_args);
+                let target = self.supported(&target, e.span)?;
+                let mut given = self.expr(value)?;
+                if !matches!(given.ty, Ty::Maybe(_)) {
+                    given = some(given);
+                }
+                let decoded = self.decode_call(&target, given, str_expr("", e.span))?;
+                if *is_result {
+                    return Ok(decoded.kind);
+                }
+                let (bind, read) = self.subject(decoded);
+                let ok = expr(
+                    Ty::Bool,
+                    e.span,
+                    ExprKind::IsVariant(Box::new(read.clone()), 0),
+                );
+                let test = expr(Ty::Bool, e.span, ExprKind::Seq(vec![bind, ok]));
+                let value = expr(target, e.span, ExprKind::VariantField(Box::new(read), 0, 0));
+                let none = expr(ty.clone(), e.span, ExprKind::None);
+                ExprKind::If(Box::new(test), Box::new(some(value)), Some(Box::new(none)))
+            }
             Ast::Opt(access) => {
                 let (Ast::Field(base, _) | Ast::Method(base, ..) | Ast::Index(base, _)) =
                     &access.kind
@@ -1903,6 +1934,474 @@ impl<'a> Lowerer<'a> {
             captures: None,
         };
         Ok((id, func))
+    }
+
+    fn decoded_ty(&mut self, ty: &Ty, span: Span) -> Lowered<Ty> {
+        let error = Ty::Named(SHAPE_ERROR.to_string(), Vec::new());
+        self.supported(
+            &Ty::Named(RESULT.to_string(), vec![ty.clone(), error]),
+            span,
+        )
+    }
+
+    fn decode_call(&mut self, ty: &Ty, given: Expr, path: Expr) -> Lowered<Expr> {
+        let span = given.span;
+        let key = format!("decode {}", Show(ty));
+        let id = match self.ids.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = self.ids.len() + 1;
+                self.ids.insert(key, id);
+                self.decode_queue.push((id, ty.clone()));
+                id
+            }
+        };
+        let result = self.decoded_ty(ty, span)?;
+        let args = vec![Arg::Value(given), Arg::Value(path)];
+        Ok(expr(result, span, ExprKind::Call(id, args)))
+    }
+
+    fn decode_child(&mut self, ty: &Ty, given: Expr, path: Expr, ret: &Ty) -> Lowered<Expr> {
+        let span = given.span;
+        let result = self.decode_call(ty, given, path)?;
+        let (bind, read) = self.subject(result);
+        let failed = expr(
+            Ty::Bool,
+            span,
+            ExprKind::IsVariant(Box::new(read.clone()), 1),
+        );
+        let error = Ty::Named(SHAPE_ERROR.to_string(), Vec::new());
+        let error = expr(
+            error,
+            span,
+            ExprKind::VariantField(Box::new(read.clone()), 1, 0),
+        );
+        let pass = expr(ret.clone(), span, ExprKind::Variant(1, vec![error]));
+        let pass = expr(Ty::Never, span, ExprKind::Return(Some(Box::new(pass))));
+        let check = expr(
+            Ty::Void,
+            span,
+            ExprKind::If(Box::new(failed), Box::new(pass), None),
+        );
+        let value = expr(
+            ty.clone(),
+            span,
+            ExprKind::VariantField(Box::new(read), 0, 0),
+        );
+        Ok(expr(
+            ty.clone(),
+            span,
+            ExprKind::Seq(vec![bind, check, value]),
+        ))
+    }
+
+    fn child_path(&self, path: &Expr, name: Expr) -> Expr {
+        let span = path.span;
+        let empty = expr(
+            Ty::Bool,
+            span,
+            binary(BinOp::Eq, path.clone(), str_expr("", span)),
+        );
+        let joined = concat(vec![path.clone(), str_expr(".", span), name.clone()], span);
+        let kind = ExprKind::If(Box::new(empty), Box::new(name), Some(Box::new(joined)));
+        expr(Ty::Str, span, kind)
+    }
+
+    fn decoder(&mut self, ty: &Ty) -> Lowered<Func> {
+        let span = Span::default();
+        let dyn_ty = Ty::Named(DYN.to_string(), Vec::new());
+        let given_ty = Ty::maybe(dyn_ty.clone());
+        let ret = self.decoded_ty(ty, span)?;
+        (self.type_args, self.this, self.ret) = (HashMap::new(), None, ret.clone());
+        self.locals = vec![given_ty.clone(), Ty::Str];
+        let given = expr(given_ty, span, ExprKind::Local(0));
+        let path = expr(Ty::Str, span, ExprKind::Local(1));
+        let ok = |v: Expr| expr(ret.clone(), span, ExprKind::Variant(0, vec![v]));
+        let error = Ty::Named(SHAPE_ERROR.to_string(), Vec::new());
+        let shape = vec![path.clone(), str_expr(&Show(ty).to_string(), span)];
+        let shape = expr(error, span, ExprKind::Record(shape));
+        let err = expr(ret.clone(), span, ExprKind::Variant(1, vec![shape]));
+        let present = expr(Ty::Bool, span, ExprKind::IsSome(Box::new(given.clone())));
+        let d = expr(dyn_ty, span, ExprKind::Unwrap(Box::new(given)));
+        let body = match ty {
+            Ty::Maybe(inner) => {
+                let value = self.decode_child(inner, some(d), path, &ret)?;
+                let none = expr(ty.clone(), span, ExprKind::None);
+                let kind = ExprKind::If(
+                    Box::new(present),
+                    Box::new(ok(some(value))),
+                    Some(Box::new(ok(none))),
+                );
+                expr(ret.clone(), span, kind)
+            }
+            _ => {
+                let (tag, decoded) = self.decode_present(ty, d.clone(), &path, &ret, &err)?;
+                let fits = match tag {
+                    Some(tag) => {
+                        let is = expr(Ty::Bool, span, ExprKind::IsVariant(Box::new(d), tag));
+                        expr(Ty::Bool, span, binary(BinOp::And, present, is))
+                    }
+                    None => present,
+                };
+                let kind = ExprKind::If(Box::new(fits), Box::new(decoded), Some(Box::new(err)));
+                expr(ret.clone(), span, kind)
+            }
+        };
+        Ok(Func {
+            name: format!("decode {}", Show(ty)),
+            params: 2,
+            refs: Vec::new(),
+            locals: std::mem::take(&mut self.locals),
+            body: expr(ret.clone(), span, ExprKind::Block(vec![body])),
+            ret,
+            captures: None,
+        })
+    }
+
+    fn decode_present(
+        &mut self,
+        ty: &Ty,
+        d: Expr,
+        path: &Expr,
+        ret: &Ty,
+        err: &Expr,
+    ) -> Lowered<(Option<usize>, Expr)> {
+        let span = d.span;
+        let given_ty = Ty::maybe(d.ty.clone());
+        let ok = |v: Expr| expr(ret.clone(), span, ExprKind::Variant(0, vec![v]));
+        let field = |tag, field_ty: Ty| {
+            expr(
+                field_ty,
+                span,
+                ExprKind::VariantField(Box::new(d.clone()), tag, 0),
+            )
+        };
+        let items_ty = Ty::List(Box::new(given_ty.clone()));
+        let object_ty = Ty::Named(MAP.to_string(), vec![Ty::Str, given_ty.clone()]);
+        let fallback = |fits: Expr, value: Expr| {
+            let kind = ExprKind::If(Box::new(fits), Box::new(value), Some(Box::new(err.clone())));
+            expr(ret.clone(), span, kind)
+        };
+        Ok(match ty {
+            _ if is_dyn(ty) => (None, ok(d)),
+            Ty::Int => (Some(1), ok(field(1, Ty::Int))),
+            Ty::Bool => (Some(0), ok(field(0, Ty::Bool))),
+            Ty::Str => (Some(3), ok(field(3, Ty::Str))),
+            Ty::Float => {
+                let is_int = expr(Ty::Bool, span, ExprKind::IsVariant(Box::new(d.clone()), 1));
+                let is_float = expr(Ty::Bool, span, ExprKind::IsVariant(Box::new(d.clone()), 2));
+                let value = ExprKind::If(
+                    Box::new(is_int.clone()),
+                    Box::new(to_float(field(1, Ty::Int))),
+                    Some(Box::new(field(2, Ty::Float))),
+                );
+                let value = ok(expr(Ty::Float, span, value));
+                let fits = expr(Ty::Bool, span, binary(BinOp::Or, is_int, is_float));
+                (None, fallback(fits, value))
+            }
+            Ty::List(elem) => {
+                let items = field(4, items_ty);
+                let list = self.decode_items(items, elem, path, ret, ListOp::Push, ty)?;
+                (Some(4), ok(list))
+            }
+            Ty::Named(n, args) if n == SET => {
+                let items = field(4, items_ty);
+                let set = self.decode_items(items, &args[0], path, ret, ListOp::Add, ty)?;
+                (Some(4), ok(set))
+            }
+            Ty::Record(names, fields) if names.is_empty() => {
+                let (bind, items) = self.subject(field(4, items_ty));
+                let mut values = Vec::new();
+                for (i, f) in fields.iter().enumerate() {
+                    let at = expr(Ty::Int, span, ExprKind::Int(i as i64));
+                    let item = ExprKind::Index(Box::new(items.clone()), Box::new(at));
+                    let item = expr(given_ty.clone(), span, item);
+                    let at = concat(vec![path.clone(), str_expr(&format!("[{i}]"), span)], span);
+                    values.push(self.decode_child(f, item, at, ret)?);
+                }
+                let length = expr(Ty::Int, span, ExprKind::Length(Box::new(items)));
+                let n = expr(Ty::Int, span, ExprKind::Int(fields.len() as i64));
+                let fits = expr(Ty::Bool, span, binary(BinOp::Eq, length, n));
+                let record = ok(expr(ty.clone(), span, ExprKind::Record(values)));
+                let checked = fallback(fits, record);
+                (
+                    Some(4),
+                    expr(ret.clone(), span, ExprKind::Seq(vec![bind, checked])),
+                )
+            }
+            Ty::Record(names, fields) => {
+                let mut values = Vec::new();
+                for (name, f) in names.iter().zip(fields) {
+                    let at = self.child_path(path, str_expr(name, span));
+                    let given = self.dyn_get(d.clone(), str_expr(name, span), &given_ty);
+                    let given = expr(given_ty.clone(), span, given);
+                    values.push(self.decode_child(f, given, at, ret)?);
+                }
+                (
+                    Some(5),
+                    ok(expr(ty.clone(), span, ExprKind::Record(values))),
+                )
+            }
+            Ty::Named(n, args) if n == MAP && args[0] == Ty::Str => {
+                let list = entries(field(5, object_ty)).expect("a map");
+                let entry = list_elem(&list.ty).expect("a list").clone();
+                let var = self.local(entry.clone());
+                let read = || expr(entry.clone(), span, ExprKind::Local(var));
+                let key = expr(Ty::Str, span, ExprKind::Field(Box::new(read()), 0));
+                let given = expr(given_ty.clone(), span, ExprKind::Field(Box::new(read()), 1));
+                let at = self.child_path(path, key.clone());
+                let value = self.decode_child(&args[1], given, at, ret)?;
+                let (at, place, items) = self.collection(ty, span);
+                let put = ExprKind::ListOp(ListOp::Put, place, vec![key, value]);
+                let body = Box::new(expr(Ty::Void, span, put));
+                let each = ExprKind::ForList {
+                    var,
+                    list: Box::new(list),
+                    body,
+                };
+                let map = self.collection_done(at, items, vec![expr(Ty::Void, span, each)], span);
+                (Some(5), ok(map))
+            }
+            Ty::Named(n, _) if self.enums.contains_key(n) => {
+                (None, self.decode_variant(ty, d, path, ret, err)?)
+            }
+            Ty::Named(n, args) if self.class_decls.contains_key(n.as_str()) => {
+                let decl = self.class_decls[n.as_str()];
+                let map = type_map(&self.classes[n].params, args);
+                let mut values = Vec::new();
+                for (i, param) in decl.fields.iter().enumerate() {
+                    let f = self.classes[n].fields[i].1.substitute(&map);
+                    let f = match param.is_shared {
+                        true => elem_of_box(&f),
+                        false => f,
+                    };
+                    let key = str_expr(&i.to_string(), span);
+                    let by_index = expr(
+                        given_ty.clone(),
+                        span,
+                        self.dyn_get(d.clone(), key, &given_ty),
+                    );
+                    let key = str_expr(&param.name, span);
+                    let by_name = expr(
+                        given_ty.clone(),
+                        span,
+                        self.dyn_get(d.clone(), key, &given_ty),
+                    );
+                    let given = ExprKind::Coalesce(Box::new(by_index), Box::new(by_name));
+                    let (bind, given) = self.subject(expr(given_ty.clone(), span, given));
+                    let at = self.child_path(path, str_expr(&param.name, span));
+                    let decoded = self.decode_child(&f, given.clone(), at, ret)?;
+                    let value = match &param.default {
+                        Some(default) => {
+                            let default = self.default(default, &map)?;
+                            let is_some = expr(Ty::Bool, span, ExprKind::IsSome(Box::new(given)));
+                            let kind = ExprKind::If(
+                                Box::new(is_some),
+                                Box::new(decoded),
+                                Some(Box::new(default)),
+                            );
+                            expr(f.clone(), span, kind)
+                        }
+                        None => decoded,
+                    };
+                    let value = expr(f.clone(), span, ExprKind::Seq(vec![bind, value]));
+                    values.push(match param.is_shared {
+                        true => self.boxed_cell(value),
+                        false => value,
+                    });
+                }
+                let record = expr(ty.clone(), span, ExprKind::Record(values));
+                (Some(5), ok(self.initialized(record, decl, span)?))
+            }
+            _ => (Some(usize::MAX), err.clone()),
+        })
+    }
+
+    fn decode_variant(
+        &mut self,
+        ty: &Ty,
+        d: Expr,
+        path: &Expr,
+        ret: &Ty,
+        err: &Expr,
+    ) -> Lowered<Expr> {
+        let span = d.span;
+        let Ty::Named(enum_name, _) = ty else {
+            unreachable!("an enum is named");
+        };
+        let short = enum_name
+            .rsplit('.')
+            .next()
+            .unwrap_or(enum_name)
+            .to_string();
+        let given_ty = Ty::maybe(d.ty.clone());
+        let fail = || {
+            expr(
+                Ty::Never,
+                span,
+                ExprKind::Return(Some(Box::new(err.clone()))),
+            )
+        };
+        let when = |test: Expr, then: Expr| {
+            expr(
+                Ty::Void,
+                span,
+                ExprKind::If(Box::new(test), Box::new(then), None),
+            )
+        };
+        let is = |tag| {
+            expr(
+                Ty::Bool,
+                span,
+                ExprKind::IsVariant(Box::new(d.clone()), tag),
+            )
+        };
+        let (name, has_fields) = (self.local(Ty::Str), self.local(Ty::Bool));
+        let set = |local, value| expr(Ty::Void, span, ExprKind::SetLocal(local, Box::new(value)));
+        let tag_field = self.dyn_get(d.clone(), str_expr("type", span), &given_ty);
+        let (tag_bind, tag_field) = self.subject(expr(given_ty.clone(), span, tag_field));
+        let tag_value = expr(
+            d.ty.clone(),
+            span,
+            ExprKind::Unwrap(Box::new(tag_field.clone())),
+        );
+        let tag_is_text = vec![
+            tag_bind,
+            expr(Ty::Bool, span, ExprKind::IsSome(Box::new(tag_field))),
+        ];
+        let tag_is_text = expr(Ty::Bool, span, ExprKind::Seq(tag_is_text));
+        let text_tag = ExprKind::IsVariant(Box::new(tag_value.clone()), 3);
+        let tag_is_text = binary(BinOp::And, tag_is_text, expr(Ty::Bool, span, text_tag));
+        let from_object = vec![
+            set(
+                name,
+                expr(
+                    Ty::Str,
+                    span,
+                    ExprKind::VariantField(Box::new(tag_value), 3, 0),
+                ),
+            ),
+            set(has_fields, expr(Ty::Bool, span, ExprKind::Bool(true))),
+        ];
+        let from_object = expr(Ty::Void, span, ExprKind::Block(from_object));
+        let object = expr(
+            Ty::Bool,
+            span,
+            binary(BinOp::And, is(5), expr(Ty::Bool, span, tag_is_text)),
+        );
+        let from_object = ExprKind::If(
+            Box::new(object),
+            Box::new(from_object),
+            Some(Box::new(fail())),
+        );
+        let from_text = vec![
+            set(
+                name,
+                expr(
+                    Ty::Str,
+                    span,
+                    ExprKind::VariantField(Box::new(d.clone()), 3, 0),
+                ),
+            ),
+            set(has_fields, expr(Ty::Bool, span, ExprKind::Bool(false))),
+        ];
+        let from_text = expr(Ty::Void, span, ExprKind::Block(from_text));
+        let named = ExprKind::If(
+            Box::new(is(3)),
+            Box::new(from_text),
+            Some(Box::new(expr(Ty::Void, span, from_object))),
+        );
+        let mut body = vec![
+            expr(Ty::Void, span, ExprKind::Declare(name)),
+            expr(Ty::Void, span, ExprKind::Declare(has_fields)),
+            expr(Ty::Void, span, named),
+        ];
+        let variants: Vec<(String, Vec<String>)> = (self.enums[enum_name].variants.iter())
+            .map(|v| {
+                (
+                    v.name.clone(),
+                    v.fields.iter().map(|(n, _)| n.clone()).collect(),
+                )
+            })
+            .collect();
+        for (tag, (vname, names)) in variants.into_iter().enumerate() {
+            let read_name = expr(Ty::Str, span, ExprKind::Local(name));
+            let args = vec![read_name, str_expr(&short, span), str_expr(&vname, span)];
+            let matched = expr(
+                Ty::Bool,
+                span,
+                ExprKind::External("tag_is".to_string(), args),
+            );
+            let mut then = Vec::new();
+            if !names.is_empty() {
+                let read = expr(Ty::Bool, span, ExprKind::Local(has_fields));
+                let missing = expr(
+                    Ty::Bool,
+                    span,
+                    ExprKind::Unary(ast::UnOp::Not, Box::new(read)),
+                );
+                then.push(when(missing, fail()));
+            }
+            let mut values = Vec::new();
+            for (i, (n, f)) in names.iter().zip(self.variant_fields(ty, tag)).enumerate() {
+                let key = if n.is_empty() {
+                    i.to_string()
+                } else {
+                    n.clone()
+                };
+                let given = self.dyn_get(d.clone(), str_expr(&key, span), &given_ty);
+                let given = expr(given_ty.clone(), span, given);
+                let at = self.child_path(path, str_expr(&key, span));
+                values.push(self.decode_child(&f, given, at, ret)?);
+            }
+            let variant = expr(ty.clone(), span, ExprKind::Variant(tag, values));
+            let done = expr(ret.clone(), span, ExprKind::Variant(0, vec![variant]));
+            then.push(expr(
+                Ty::Never,
+                span,
+                ExprKind::Return(Some(Box::new(done))),
+            ));
+            body.push(when(matched, expr(Ty::Void, span, ExprKind::Block(then))));
+        }
+        body.push(err.clone());
+        Ok(expr(ret.clone(), span, ExprKind::Block(body)))
+    }
+
+    fn decode_items(
+        &mut self,
+        items: Expr,
+        elem: &Ty,
+        path: &Expr,
+        ret: &Ty,
+        op: ListOp,
+        ty: &Ty,
+    ) -> Lowered<Expr> {
+        let span = items.span;
+        let given_ty = list_elem(&items.ty).expect("a list").clone();
+        let (bind, items) = self.subject(items);
+        let i = self.local(Ty::Int);
+        let index = expr(Ty::Int, span, ExprKind::Local(i));
+        let item = ExprKind::Index(Box::new(items.clone()), Box::new(index.clone()));
+        let item = expr(given_ty, span, item);
+        let parts = vec![
+            path.clone(),
+            str_expr("[", span),
+            self.text(index)?,
+            str_expr("]", span),
+        ];
+        let value = self.decode_child(elem, item, concat(parts, span), ret)?;
+        let (at, place, mut out) = self.collection(ty, span);
+        let add = expr(Ty::Void, span, ExprKind::ListOp(op, place, vec![value]));
+        let length = expr(Ty::Int, span, ExprKind::Length(Box::new(items)));
+        let each = ExprKind::ForRange {
+            var: i,
+            start: Box::new(expr(Ty::Int, span, ExprKind::Int(0))),
+            end: Box::new(length),
+            inclusive: false,
+            body: Box::new(add),
+        };
+        out.insert(0, bind);
+        Ok(self.collection_done(at, out, vec![expr(Ty::Void, span, each)], span))
     }
 
     fn dyn_maybe(&mut self, v: Expr, dyn_ty: &Ty) -> Lowered<Expr> {
@@ -2723,22 +3222,26 @@ impl<'a> Lowerer<'a> {
             }
         }
         let record = expr(ty.clone(), e.span, ExprKind::Record(fields));
+        Ok(sequenced(prelude, self.initialized(record, decl, e.span)?))
+    }
+
+    fn initialized(&mut self, record: Expr, decl: &'a ClassDecl, span: Span) -> Lowered<Expr> {
         let Some(init) = &decl.init else {
-            return Ok(sequenced(prelude, record));
+            return Ok(record);
         };
         if !init.params.is_empty() {
             return unsupported(init.span);
         }
-        let (id, _) = self.func_id(init, e.id, Some(ty.clone()), e.span)?;
+        let ty = record.ty.clone();
+        let (id, _) = self.func_id(init, init.id, Some(ty.clone()), span)?;
         let this = self.local(ty.clone());
         let place = self.root_place(Root::Local(this));
-        let mut items = prelude;
-        items.extend([
-            expr(Ty::Void, e.span, ExprKind::Let(this, Box::new(record))),
-            expr(Ty::Void, e.span, ExprKind::Call(id, vec![Arg::Ref(place)])),
-            expr(ty, e.span, ExprKind::Local(this)),
-        ]);
-        Ok(ExprKind::Block(items))
+        let items = vec![
+            expr(Ty::Void, span, ExprKind::Let(this, Box::new(record))),
+            expr(Ty::Void, span, ExprKind::Call(id, vec![Arg::Ref(place)])),
+            expr(ty.clone(), span, ExprKind::Local(this)),
+        ];
+        Ok(expr(ty, span, ExprKind::Block(items)))
     }
 
     fn args(

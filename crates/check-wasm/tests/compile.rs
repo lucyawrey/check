@@ -696,3 +696,25 @@ fn memory_stays_bounded_with_dyn() {
            if back.k != None { total += 1 }\n  let e = Data.parse(\"x = T(1)\")\n}\nprint(total)",
     );
 }
+
+#[test]
+fn as_behaves_the_same() {
+    same(
+        "enum Shape {\n  Square\n  Circle(radius: Float)\n}\nclass Item(name: String, size: (Int, Int), shape: Shape = Shape.Square)\n\
+         class User {\n  let name: String\n  let age: Int = 0\n  let items: Item[] = []\n  var greeting = \"\"\n\
+           init { this.greeting = \"Hi {this.name}\" }\n}\n\
+         let d = Data.parse(\"user = (name = \\\"Ana\\\", items = [(name = \\\"a\\\", size = [1, 2], shape = Circle(radius = 2)), (name = \\\"b\\\", size = [3, 4], shape = Square)])\\nbad = (name = \\\"b\\\", items = [(name = \\\"c\\\", size = [1])])\").orPanic()\n\
+         print(d.user as? User)\nprint(d.bad as? User)\nprint(d.user?.name as String ?? \"anon\")\nprint(d.nobody as Int)\n\
+         print(d.user?.items?[0]?.shape as Shape)\nprint(d.user as Map<String, Dyn>)\nprint(d.user?.items as Set<String>)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_as() {
+    stays_bounded(
+        "class Item(name: String, size: (Int, Int), tags: Set<String> = Set([]))\nvar total = 0\nfor i in 0..3000 {\n\
+           let d = Data.parse(\"items = [(name = \\\"a{i}\\\", size = [1, 2]), (name = \\\"b\\\", size = [1])]\").orPanic()\n\
+           if d.items?[0] as Item != None { total += 1 }\n  if d.items as? Item[] == d.items as? Item[] { total += 1 }\n\
+           let m = d as Map<String, Dyn>\n}\nprint(total)",
+    );
+}
