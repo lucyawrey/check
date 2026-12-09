@@ -841,7 +841,9 @@ impl Gen<'_> {
                 for arg in args {
                     self.expr(arg)?;
                 }
-                let tys: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();
+                self.at(e.span);
+                let mut tys: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();
+                tys.push(Ty::Bool);
                 self.borrowing(func, &tys);
             }
             ExprKind::Print(x) => {

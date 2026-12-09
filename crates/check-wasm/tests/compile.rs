@@ -3,20 +3,20 @@ use std::collections::HashMap;
 use check_core::diag::Severity;
 use check_core::modules::MemFiles;
 use check_core::{Outcome, Report, check_source, lower::lower, run_source};
-use check_wasm::{MemoryOutputPipe, RUNTIME, compile, execute, run_program};
+use check_wasm::{MemoryInputPipe, MemoryOutputPipe, RUNTIME, compile, execute, run_program};
 
 fn output(pipe: &MemoryOutputPipe) -> String {
     String::from_utf8(pipe.contents().to_vec()).unwrap()
 }
 
-fn run_wasm(src: &str) -> (Report, String) {
+fn run_wasm(src: &str, input: &str) -> (Report, String) {
     let files = MemFiles(HashMap::from([("test.check".to_string(), src.to_string())]));
     let stdout = MemoryOutputPipe::new(1 << 20);
     let report = run_program(
         "test.check",
         &files,
         false,
-        std::io::empty(),
+        MemoryInputPipe::new(input.to_string()),
         stdout.clone(),
     );
     if let Outcome::CheckFailed = report.outcome {
@@ -29,9 +29,13 @@ fn run_wasm(src: &str) -> (Report, String) {
 }
 
 fn same(src: &str) {
+    same_with_input(src, "");
+}
+
+fn same_with_input(src: &str, input: &str) {
     let mut interpreted = Vec::new();
-    let report = run_source("test.check", src, &mut std::io::empty(), &mut interpreted);
-    let (wasm, wasm_output) = run_wasm(src);
+    let report = run_source("test.check", src, &mut input.as_bytes(), &mut interpreted);
+    let (wasm, wasm_output) = run_wasm(src, input);
     assert_eq!(
         wasm_output,
         String::from_utf8(interpreted).unwrap(),
@@ -529,4 +533,22 @@ fn memory_stays_bounded_while_lending_globals_by_ref() {
         "var xs = [\"a\"]\nfunc f(ref a: String[]) { a[0] = \"b {a.length()}\" }\nfunc g(ref a: String[]) { }\n\
          for i in 0..100000 {\n  f(xs)\n  g(xs)\n}\nprint(xs)",
     );
+}
+
+#[test]
+fn input_reads_lines_from_stdin_until_none() {
+    let src = "print(input(\"name? \"))\nprint(input())\nprint(input())\nprint(input())";
+    same_with_input(src, "Ana\r\n\nlast");
+}
+
+#[test]
+fn string_and_number_methods_match_the_interpreter() {
+    same(
+        "let s = \"  Hello World  \"\nprint(s.upper())\nprint(s.trim().lower())\nprint(s.isBlank())\n\
+         print(\"\".isEmpty())\nprint(s.contains(\"lo W\"))\nprint(\"a,b,,c\".split(\",\"))\nprint(s.split())\n\
+         print(\"aaa\".replace(\"a\", \"b\", 2))\nprint(\"aaa\".replace(\"a\", \"b\", -1))\nprint(\"aaa\".replace(\"a\", \"b\"))\n\
+         print(Int.parse(\" 42 \"))\nprint(Int.parse(\"x\"))\nprint(Float.parse(\"2.5\"))\n\
+         print(2.5.round())\nprint(-2.5.floor())\nprint(2.1.ceil())\nprint(-2.7.truncate())\nprint(3.toFloat())",
+    );
+    same("let big = 1e300\nprint(big.round())");
 }

@@ -781,7 +781,7 @@ impl<'a> Lowerer<'a> {
             return Ok(ExprKind::Panic(Box::new(reason)));
         }
         if decl.body.is_none() {
-            return Ok(ExprKind::External(name.clone(), self.values(args, e.span)?));
+            return self.external(e, decl, Vec::new(), args, &HashMap::new());
         }
         let (id, type_args) = self.func_id(decl, e.id, None, callee.span)?;
         let (prelude, args) = self.args(&decl.params, args, &type_args, e.span)?;
@@ -811,6 +811,9 @@ impl<'a> Lowerer<'a> {
         let key = match self.info.resolved.get(&e.id) {
             Some(Resolved::Static(key)) => {
                 let decl = self.decls[key.as_str()];
+                if decl.body.is_none() {
+                    return self.external(e, decl, Vec::new(), args, &HashMap::new());
+                }
                 let (id, type_args) = self.func_id(decl, e.id, None, e.span)?;
                 let (prelude, args) = self.args(&decl.params, args, &type_args, e.span)?;
                 return Ok(self.sequenced_call(e, prelude, id, args));
@@ -877,8 +880,45 @@ impl<'a> Lowerer<'a> {
                 };
                 ExprKind::OrPanic(Box::new(recv), Box::new(reason))
             }
-            _ => return unsupported(e.span),
+            (_, _, _) => match decl {
+                Some(decl) => {
+                    let map = match recv_ty {
+                        Ty::List(elem) | Ty::Maybe(elem) => {
+                            HashMap::from([("T".to_string(), (**elem).clone())])
+                        }
+                        _ => HashMap::new(),
+                    };
+                    let recv = self.expr(recv)?;
+                    return self.external(e, decl, vec![recv], args, &map);
+                }
+                None => return unsupported(e.span),
+            },
         })
+    }
+
+    fn external(
+        &mut self,
+        e: &'a ast::Expr,
+        decl: &'a FuncDecl,
+        mut values: Vec<Expr>,
+        args: &'a [ast::Arg],
+        type_args: &HashMap<String, Ty>,
+    ) -> Lowered<ExprKind> {
+        let span = e.span;
+        let (prelude, args) = self.args(&decl.params, args, type_args, span)?;
+        for arg in args {
+            match arg {
+                Arg::Value(v) => values.push(v),
+                Arg::Ref(_) => return unsupported(span),
+            }
+        }
+        let name = (decl.name.strip_prefix("check.std."))
+            .or_else(|| decl.name.strip_prefix("check.cli."))
+            .unwrap_or(&decl.name)
+            .replace('.', "_")
+            .to_lowercase();
+        let call = expr(self.ty(e.id), span, ExprKind::External(name, values));
+        Ok(sequenced(prelude, call))
     }
 
     fn construct(

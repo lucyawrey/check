@@ -3,6 +3,8 @@ use std::ptr::{copy, copy_nonoverlapping};
 
 use crate::Panic;
 
+mod methods;
+
 const HEADER: usize = 8;
 
 #[link(wasm_import_module = "wasi_snapshot_preview1")]
@@ -72,6 +74,7 @@ pub extern "C" fn check_retain(s: Str) -> Str {
 
 const BLOCK_ALIGN: usize = 8;
 const LIST_HEADER: usize = 16;
+const BOX_SIZE: u32 = 16;
 
 fn block_layout(size: usize) -> Layout {
     Layout::from_size_align(size, BLOCK_ALIGN).expect("block size")
@@ -259,15 +262,17 @@ pub extern "C" fn check_float_pow(a: f64, b: f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn check_print(s: Str) {
-    let newline = b'\n';
-    let iovs = [
-        [s.bytes().as_ptr() as u32, s.len() as u32],
-        [&newline as *const u8 as u32, 1],
-    ];
-    for iov in &iovs {
-        let mut written = 0;
-        unsafe { fd_write(1, iov, 1, &mut written) };
+    write_out(s.bytes());
+    write_out(b"\n");
+}
+
+fn write_out(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
     }
+    let iov = [bytes.as_ptr() as u32, bytes.len() as u32];
+    let mut written = 0;
+    unsafe { fd_write(1, &iov, 1, &mut written) };
 }
 
 fn stop(p: Panic, at: u32) -> ! {
