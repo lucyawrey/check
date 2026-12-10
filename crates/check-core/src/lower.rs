@@ -54,6 +54,7 @@ struct Lowerer<'a> {
     decode_queue: Vec<(FuncId, Ty)>,
     live_refs: Vec<Expr>,
     loop_refs: usize,
+    loop_out: Option<(LocalId, bool)>,
 }
 
 pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program> {
@@ -122,6 +123,7 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         decode_queue: Vec::new(),
         live_refs: Vec::new(),
         loop_refs: 0,
+        loop_out: None,
     };
     consts.sort_by(|a, b| a.0.cmp(&b.0));
     let order: Vec<String> = consts.iter().chain(&data).map(|(k, _)| k.clone()).collect();
@@ -472,6 +474,7 @@ impl<'a> Lowerer<'a> {
     fn stored(&mut self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Range => true,
+            Ty::Maybe(inner) if **inner == Ty::Void => true,
             Ty::Maybe(inner) | Ty::List(inner) => self.stored(inner, seen),
             Ty::Record(_, fields) => fields.iter().all(|f| self.stored(f, seen)),
             Ty::Func(params, ret) => {
@@ -975,11 +978,40 @@ impl<'a> Lowerer<'a> {
         ExprKind::Block(items)
     }
 
-    fn looped<T>(&mut self, lower: impl FnOnce(&mut Self) -> Lowered<T>) -> Lowered<T> {
+    fn looped<T>(
+        &mut self,
+        out: Option<(LocalId, bool)>,
+        lower: impl FnOnce(&mut Self) -> Lowered<T>,
+    ) -> Lowered<T> {
         let outer = std::mem::replace(&mut self.loop_refs, self.live_refs.len());
+        let outer_out = std::mem::replace(&mut self.loop_out, out);
         let lowered = lower(self);
         self.loop_refs = outer;
+        self.loop_out = outer_out;
         lowered
+    }
+
+    fn valued(
+        &mut self,
+        ty: &Ty,
+        wraps: bool,
+        span: Span,
+        lower: impl FnOnce(&mut Self, Option<(LocalId, bool)>) -> Lowered<ExprKind>,
+    ) -> Lowered<ExprKind> {
+        if matches!(ty, Ty::Void | Ty::Never) {
+            return lower(self, None);
+        }
+        let out = self.local(ty.clone());
+        let start = match wraps {
+            true => ExprKind::Let(out, Box::new(expr(ty.clone(), span, ExprKind::None))),
+            false => ExprKind::Declare(out),
+        };
+        let walk = lower(self, Some((out, wraps)))?;
+        Ok(ExprKind::Block(vec![
+            expr(Ty::Void, span, start),
+            expr(Ty::Void, span, walk),
+            expr(ty.clone(), span, ExprKind::Local(out)),
+        ]))
     }
 
     fn with_is_binds<T>(
@@ -1546,31 +1578,46 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Ast::While(cond, body) => {
-                if *ty != Ty::Void {
-                    return unsupported(e.span);
-                }
-                let mark = self.is_binds.len();
-                let cond = self.expr(cond)?;
-                let body = self.looped(|this| this.with_is_binds(mark, |this| this.expr(body)))?;
-                self.is_binds.truncate(mark);
-                ExprKind::While(Box::new(cond), Box::new(body))
+                let wraps = self.info.wrapping.contains(&e.id);
+                self.valued(ty, wraps, e.span, |this, out| {
+                    let mark = this.is_binds.len();
+                    let cond = this.expr(cond)?;
+                    let body =
+                        this.looped(out, |this| this.with_is_binds(mark, |this| this.expr(body)))?;
+                    this.is_binds.truncate(mark);
+                    Ok(ExprKind::While(Box::new(cond), Box::new(body)))
+                })?
             }
-            Ast::Loop(body) if *ty == Ty::Void || *ty == Ty::Never => {
+            Ast::Loop(body) => self.valued(ty, false, e.span, |this, out| {
                 let always = expr(Ty::Bool, e.span, ExprKind::Bool(true));
-                let body = self.looped(|this| this.expr(body))?;
-                ExprKind::While(Box::new(always), Box::new(body))
-            }
+                let body = this.looped(out, |this| this.expr(body))?;
+                Ok(ExprKind::While(Box::new(always), Box::new(body)))
+            })?,
             Ast::For(pattern, iter, body, false) => {
-                if *ty != Ty::Void {
-                    return unsupported(e.span);
-                }
-                self.looped(|this| this.for_loop(pattern, iter, body))?
+                let wraps = self.info.wrapping.contains(&e.id);
+                self.valued(ty, wraps, e.span, |this, out| {
+                    this.looped(out, |this| this.for_loop(pattern, iter, body))
+                })?
             }
             Ast::For(pattern, iter, body, true) => match &pattern.kind {
                 PatternKind::Name(name) if *ty == Ty::Void => self.for_ref(name, iter, body)?,
                 _ => return unsupported(e.span),
             },
             Ast::Break(None) => self.written_back(self.loop_refs, ExprKind::Break, e.span),
+            Ast::Break(Some(value)) => {
+                let Some((out, wraps)) = self.loop_out else {
+                    return unsupported(e.span);
+                };
+                let mut value = self.expr(value)?;
+                if wraps {
+                    value = some(value);
+                }
+                let exit = self.written_back(self.loop_refs, ExprKind::Break, e.span);
+                ExprKind::Block(vec![
+                    expr(Ty::Void, e.span, ExprKind::SetLocal(out, Box::new(value))),
+                    expr(Ty::Never, e.span, exit),
+                ])
+            }
             Ast::Continue => self.written_back(self.loop_refs, ExprKind::Continue, e.span),
             Ast::Return(value) => {
                 let mut items = Vec::new();
@@ -1630,7 +1677,7 @@ impl<'a> Lowerer<'a> {
         ];
         let write = expr(Ty::Void, span, ExprKind::Block(write));
         self.scopes.push(HashMap::from([(name, Root::Local(var))]));
-        let body = self.looped(|this| {
+        let body = self.looped(None, |this| {
             this.live_refs.push(write.clone());
             let body = this.expr(body);
             this.live_refs.pop();
@@ -1896,6 +1943,7 @@ impl<'a> Lowerer<'a> {
             std::mem::take(&mut self.place_lets),
             std::mem::take(&mut self.live_refs),
             std::mem::take(&mut self.loop_refs),
+            self.loop_out.take(),
         );
         let lowered = self.lambda_body(e, params, param_tys, body, &captures, &captured);
         (
@@ -1908,6 +1956,7 @@ impl<'a> Lowerer<'a> {
             self.place_lets,
             self.live_refs,
             self.loop_refs,
+            self.loop_out,
         ) = saved;
         let id = self.new_func(lowered?);
         let sig = (self.info.signatures.get(&e.id).cloned()).unwrap_or_default();

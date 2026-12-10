@@ -1317,6 +1317,11 @@ impl<'p> Gen<'p> {
         if !boxed(inner) {
             return;
         }
+        if *inner == Ty::Void {
+            self.f().i32_const(BOX_SIZE);
+            self.call_rt("check_alloc");
+            return;
+        }
         let value = self.set_temp(inner);
         let b = self.temp(ValType::I32);
         self.f().i32_const(BOX_SIZE);
@@ -1329,6 +1334,10 @@ impl<'p> Gen<'p> {
 
     fn unwrap(&mut self, inner: &Ty) {
         if !boxed(inner) {
+            return;
+        }
+        if *inner == Ty::Void {
+            self.call_helper(Helper::Release(Ty::maybe(Ty::Void)));
             return;
         }
         let b = self.set_temp(&Ty::Bool);

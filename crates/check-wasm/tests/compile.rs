@@ -778,3 +778,13 @@ fn memory_stays_bounded_with_boxed_interface_values() {
          var total = 0.0\nfor i in 0..3000 {\n  let names = [\"a{i}\", \"b\"]\n  let shapes: Shape[] = names\n  for s in shapes { total += s.area() }\n}\nprint(total)",
     );
 }
+
+#[test]
+fn loops_with_values_and_try_on_void_functions_behave_the_same() {
+    same(
+        "let words = [\"a\", \"bee\", \"c\"]\nvar i = 0\nlet found = loop {\n  let w = words[i] ?? \"\"\n  if w == \"bee\" { break w }\n  i += 1\n}\n\
+         let first = for w in words { if w != \"bee\" { break w } }\nlet none = for w in words { if w == \"z\" { break w } }\n\
+         var n = 0\nlet big = while n < 10 {\n  n += 1\n  if n * n > 20 { break n }\n}\nprint(\"{found} {first} {none} {big}\")\n\
+         func greet() {\n  let name = try input(\"name: \")\n  print(\"hi {name}\")\n}\ntry greet()\nprint(\"done\")",
+    );
+}
