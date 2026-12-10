@@ -62,7 +62,9 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
     let mut class_decls = HashMap::new();
     let mut interfaces = HashSet::new();
     let (mut consts, mut data) = (Vec::new(), Vec::new());
-    for stmt in library.iter().chain(program) {
+    let mut library_consts = HashSet::new();
+    for (i, stmt) in library.iter().chain(program).enumerate() {
+        let in_library = i < library.len();
         let (owner, members) = match stmt {
             Stmt::Func(decl) => {
                 decls.insert(decl.name.as_str(), decl);
@@ -86,7 +88,11 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
             _ => continue,
         };
         for c in &members.consts {
-            consts.push((format!("{owner}.{}", c.name), &c.value));
+            let key = format!("{owner}.{}", c.name);
+            if in_library {
+                library_consts.insert(key.clone());
+            }
+            consts.push((key, &c.value));
         }
         for decl in members.methods.iter().chain(&members.statics) {
             decls.insert(decl.name.as_str(), decl);
@@ -126,7 +132,10 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         loop_out: None,
     };
     consts.sort_by(|a, b| a.0.cmp(&b.0));
-    let order: Vec<String> = consts.iter().chain(&data).map(|(k, _)| k.clone()).collect();
+    let order: Vec<String> = (consts.iter().chain(&data))
+        .map(|(k, _)| k.clone())
+        .filter(|k| !library_consts.contains(k))
+        .collect();
     lowerer.consts = consts.into_iter().chain(data).collect();
     let mut body = Vec::new();
     for key in &order {
@@ -375,6 +384,7 @@ fn type_name(ty: &Ty) -> &str {
         Ty::Int => "Int",
         Ty::Float => "Float",
         Ty::Bool => "Bool",
+        Ty::Char => "Char",
         Ty::Str => "String",
         Ty::List(_) => "List",
         Ty::Maybe(_) => MAYBE,
@@ -481,7 +491,7 @@ impl<'a> Lowerer<'a> {
 
     fn stored(&mut self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Range => true,
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Char | Ty::Str | Ty::Range => true,
             Ty::Maybe(inner) if **inner == Ty::Void => true,
             Ty::Maybe(inner) | Ty::List(inner) => self.stored(inner, seen),
             Ty::Record(_, fields) => fields.iter().all(|f| self.stored(f, seen)),
@@ -1388,6 +1398,7 @@ impl<'a> Lowerer<'a> {
             Ast::Int(n) => ExprKind::Int(*n),
             Ast::Float(x) => ExprKind::Float(*x),
             Ast::Bool(b) => ExprKind::Bool(*b),
+            Ast::Char(c) => ExprKind::Char(*c),
             Ast::Str(segs) => match &segs[..] {
                 [] => ExprKind::Str(String::new()),
                 [StrSeg::Text(s)] => ExprKind::Str(s.clone()),
@@ -1560,6 +1571,14 @@ impl<'a> Lowerer<'a> {
                     let key = self.expr(index)?;
                     return Ok(self.dyn_get(base, key, ty));
                 }
+                if base.ty == Ty::Str {
+                    let index = self.expr(index)?;
+                    let name = match index.ty {
+                        Ty::Range => "string_slice",
+                        _ => "string_charat",
+                    };
+                    return Ok(ExprKind::External(name.to_string(), vec![base, index]));
+                }
                 if list_elem(&base.ty).is_none() && !matches!(&base.ty, Ty::Named(n, _) if n == MAP)
                 {
                     return unsupported(e.span);
@@ -1624,7 +1643,7 @@ impl<'a> Lowerer<'a> {
             Ast::Binary(op, l, r) => {
                 let (l, r) = (self.expr(l)?, self.expr(r)?);
                 let ordered = matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge);
-                if ordered && !matches!(l.ty, Ty::Int | Ty::Float | Ty::Str) {
+                if ordered && !matches!(l.ty, Ty::Int | Ty::Float | Ty::Char | Ty::Str) {
                     return self.compare_op(*op, l, r, e.span);
                 }
                 binary(*op, l, r)

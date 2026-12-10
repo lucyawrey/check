@@ -1,1 +1,3 @@
 external func input(prompt: String = "") -> String?
+external func random(range: Range<Int>) -> Int
+external func randomFloat() -> Float

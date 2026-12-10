@@ -45,6 +45,8 @@ macro_rules! codes {
 codes! {
     unknown_character,
     unclosed_string,
+    unclosed_char,
+    not_one_char,
     unknown_escape,
     unclosed_interpolation,
     leading_zero,
@@ -201,6 +203,8 @@ codes! {
     nested_try,
     compound_on_missing_index,
     ref_changed_elsewhere,
+    empty_random_range,
+    digits_out_of_range,
     ref_global_written,
     record_beside_class,
     fields_only_body,

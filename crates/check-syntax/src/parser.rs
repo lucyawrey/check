@@ -1203,7 +1203,7 @@ impl<'a> Parser<'a> {
     fn literal_pattern(&mut self) -> PResult<Expr> {
         let expr = self.unary()?;
         let is_literal = match &expr.kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => true,
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) => true,
             ExprKind::Str(segs) => segs.iter().all(|s| matches!(s, StrSeg::Text(_))),
             ExprKind::Unary(UnOp::Neg, inner) => {
                 matches!(inner.kind, ExprKind::Int(_) | ExprKind::Float(_))
@@ -1989,6 +1989,7 @@ impl<'a> Parser<'a> {
             }
             Tok::Int(n) => ExprKind::Int(n),
             Tok::Float(f) => ExprKind::Float(f),
+            Tok::Char(c) => ExprKind::Char(c),
             Tok::Kw("true") => ExprKind::Bool(true),
             Tok::Kw("false") => ExprKind::Bool(false),
             Tok::Kw("this") => ExprKind::This,

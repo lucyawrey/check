@@ -37,3 +37,7 @@ implement Comparable for Float {
 implement Comparable for String {
   external func compare(other: String) -> Ordering
 }
+
+implement Comparable for Char {
+  external func compare(other: Char) -> Ordering
+}

@@ -275,6 +275,20 @@ pub extern "C" fn check_bool_text(b: bool) -> Str {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn check_char_text(c: u32) -> Str {
+    Str::from_parts(&[scalar(c).encode_utf8(&mut [0; 4]).as_bytes()])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_char_quote(c: u32) -> Str {
+    Str::from_parts(&[crate::quote_char(scalar(c)).as_bytes()])
+}
+
+pub(crate) fn scalar(c: u32) -> char {
+    char::from_u32(c).expect("a Char holds a Unicode scalar value")
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn check_float_pow(a: f64, b: f64) -> f64 {
     a.powf(b)
 }

@@ -131,13 +131,14 @@ pub fn run_source(
     input: &mut dyn BufRead,
     output: &mut dyn Write,
 ) -> Report {
-    run_program(path, &one_file(path, src), false, input, output)
+    run_program(path, &one_file(path, src), false, None, input, output)
 }
 
 pub fn run_program(
     entry: &str,
     files: &dyn Files,
     allow_private: bool,
+    seed: Option<u64>,
     input: &mut dyn BufRead,
     output: &mut dyn Write,
 ) -> Report {
@@ -151,7 +152,14 @@ pub fn run_program(
     let (outcome, panic_text) = if diagnostics.iter().any(|d| d.severity == Severity::Error) {
         (Outcome::CheckFailed, None)
     } else {
-        match interp::run(&program, &library, &info, input, output) {
+        match interp::run(
+            &program,
+            &library,
+            &info,
+            seed.unwrap_or_else(fresh_seed),
+            input,
+            output,
+        ) {
             Ok(None) => (Outcome::Finished, None),
             Ok(Some((span, err))) => (Outcome::Stopped, Some(stop_text(span, err, &sources))),
             Err(p) => (Outcome::Panicked(p.code), Some(panic_text(&p, &sources))),
@@ -163,6 +171,10 @@ pub fn run_program(
         panic_text,
         sources,
     }
+}
+
+pub fn fresh_seed() -> u64 {
+    std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0)
 }
 
 pub fn stop_text(span: Span, err: Option<String>, sources: &Sources) -> String {

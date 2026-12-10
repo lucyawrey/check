@@ -16,6 +16,7 @@ fn run_wasm(src: &str, input: &str) -> (Report, String) {
         "test.check",
         &files,
         false,
+        None,
         MemoryInputPipe::new(input.to_string()),
         stdout.clone(),
     );
@@ -135,6 +136,7 @@ fn stays_bounded(src: &str) {
     let stdout = MemoryOutputPipe::new(1 << 10);
     let run = execute(
         &compile(&program, RUNTIME).unwrap(),
+        0,
         std::io::empty(),
         stdout.clone(),
     )

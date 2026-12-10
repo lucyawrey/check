@@ -1,12 +1,48 @@
 implement Int {
   external func toFloat() -> Float
   external static func parse(text: String) -> Int?
+  external func toString() -> String
+
+  func abs() -> Int {
+    if this < 0 { -this } else { this }
+  }
+
+  func clamp(low: Int, high: Int) -> Int {
+    min(max(this, low), high)
+  }
 }
 
 implement Float {
+  const pi = 3.141592653589793
+
   external func round() -> Int
   external func floor() -> Int
   external func ceil() -> Int
   external func truncate() -> Int
   external static func parse(text: String) -> Float?
+  external func toString() -> String
+  external func fixed(digits: Int) -> String
+  external func sqrt() -> Float
+
+  func abs() -> Float {
+    if this < 0.0 or (this == 0.0 and 1.0 / this < 0.0) { -this } else { this }
+  }
+
+  func clamp(low: Float, high: Float) -> Float {
+    min(max(this, low), high)
+  }
+}
+
+implement Bool {
+  func toString() -> String {
+    if this { "true" } else { "false" }
+  }
+}
+
+func min<T: Comparable>(a: T, b: T) -> T {
+  if b.compare(a) is Less { b } else { a }
+}
+
+func max<T: Comparable>(a: T, b: T) -> T {
+  if b.compare(a) is Greater { b } else { a }
 }

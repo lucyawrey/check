@@ -87,6 +87,7 @@ pub struct Interpreter<'a> {
     budget: Option<u64>,
     input: &'a mut dyn BufRead,
     output: &'a mut dyn Write,
+    random: check_runtime::Random,
 }
 
 const MAX_DEPTH: usize = 10_000;
@@ -117,10 +118,11 @@ pub fn run(
     program: &[Stmt],
     library: &[Stmt],
     info: &Info,
+    seed: u64,
     input: &mut dyn BufRead,
     output: &mut dyn Write,
 ) -> Result<Option<(Span, Option<String>)>, Panic> {
-    let mut interp = match start(program, library, info, input, output) {
+    let mut interp = match start(program, library, info, seed, input, output) {
         Ok(interp) => interp,
         Err(Flow::Stop(span, err)) => return Ok(Some((span, err))),
         Err(Flow::Panic(p)) => return Err(p),
@@ -147,7 +149,7 @@ pub fn eval_data(
     id: NodeId,
 ) -> Result<Value, Panic> {
     let (mut input, mut output) = (std::io::empty(), std::io::sink());
-    let mut interp = match start(program, library, info, &mut input, &mut output) {
+    let mut interp = match start(program, library, info, 0, &mut input, &mut output) {
         Ok(interp) => interp,
         Err(Flow::Stop(span, reason)) => {
             return Err(Panic {
@@ -172,6 +174,7 @@ fn start<'a>(
     program: &[Stmt],
     library: &[Stmt],
     info: &'a Info,
+    seed: u64,
     input: &'a mut dyn BufRead,
     output: &'a mut dyn Write,
 ) -> Result<Interpreter<'a>, Flow> {
@@ -191,6 +194,7 @@ fn start<'a>(
         budget: Some(DATA_BUDGET),
         input,
         output,
+        random: check_runtime::Random::new(seed),
     };
     // Data values are built in load order, after member consts.
     let mut data = Vec::new();
@@ -701,7 +705,7 @@ impl Interpreter<'_> {
                 let inner = r.borrow().clone();
                 self.write_text(&inner, quoted, span, out)
             }
-            Value::Str(_) if !quoted => {
+            Value::Str(_) | Value::Char(_) if !quoted => {
                 out.push_str(&v.display());
                 Ok(())
             }
@@ -1384,6 +1388,7 @@ impl Interpreter<'_> {
             ExprKind::Int(n) => Ok(Value::Int(*n)),
             ExprKind::Float(f) => Ok(Value::Float(*f)),
             ExprKind::Bool(b) => Ok(Value::Bool(*b)),
+            ExprKind::Char(c) => Ok(Value::Char(*c)),
             ExprKind::Str(segs) => {
                 let mut out = String::new();
                 for seg in segs {
@@ -1541,6 +1546,9 @@ impl Interpreter<'_> {
                 let i = self.expr(index)?;
                 if l.is_dyn() {
                     return Ok(dynamic::get(&l, &i));
+                }
+                if let Value::Str(text) = &l {
+                    return Ok(string_index(text, i));
                 }
                 let is_map = matches!(l, Value::Map(_));
                 let found = match (l, i) {
@@ -1765,7 +1773,10 @@ impl Interpreter<'_> {
                 let l = self.expr(lhs)?;
                 let r = self.expr(rhs)?;
                 if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge)
-                    && !matches!(l, Value::Int(_) | Value::Float(_) | Value::Str(_))
+                    && !matches!(
+                        l,
+                        Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Char(_)
+                    )
                 {
                     return self.compare_by_method(op, l, r, span);
                 }
@@ -1958,6 +1969,7 @@ impl Interpreter<'_> {
             let mut io = Io {
                 input: &mut *self.input,
                 output: &mut *self.output,
+                random: &mut self.random,
             };
             return Ok((f(&mut io, values, span)?, Vec::new()));
         };
@@ -2245,6 +2257,19 @@ fn object_fields(v: &Value) -> (Rc<str>, Vec<Value>) {
     }
 }
 
+fn string_index(text: &str, index: Value) -> Value {
+    match index {
+        Value::Range(start, end, inclusive) => {
+            Value::Str(check_runtime::slice(text, start, end, inclusive).into())
+        }
+        Value::Int(i) => match check_runtime::char_at(text, i) {
+            Some(c) => Value::Some(Rc::new(Value::Char(c))),
+            None => Value::None,
+        },
+        _ => Value::None,
+    }
+}
+
 pub fn panic_code(p: check_runtime::Panic) -> Code {
     match p {
         check_runtime::Panic::IntegerOverflow => Code::integer_overflow,
@@ -2260,6 +2285,8 @@ pub fn panic_code(p: check_runtime::Panic) -> Code {
         check_runtime::Panic::ConstCycle => Code::const_cycle,
         check_runtime::Panic::ForRefElementGone => Code::for_ref_element_gone,
         check_runtime::Panic::RefChangedElsewhere => Code::ref_changed_elsewhere,
+        check_runtime::Panic::EmptyRandomRange => Code::empty_random_range,
+        check_runtime::Panic::DigitsOutOfRange => Code::digits_out_of_range,
     }
 }
 

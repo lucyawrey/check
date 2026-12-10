@@ -1132,6 +1132,7 @@ fn run_files(files: &[(&str, &str)], allow_private: bool) -> (Report, Vec<u8>) {
         files[0].0,
         &mem,
         allow_private,
+        None,
         &mut Cursor::new(Vec::new()),
         &mut out,
     );
@@ -4138,6 +4139,30 @@ print(d as Note)"#;
 }
 
 #[test]
+fn a_char_prints_bare_alone_and_quoted_inside_values() {
+    prints("'a'", "a");
+    prints("['a', '\\'', '\\n', 'é']", "['a', '\\'', '\\n', 'é']");
+    prints("Some('z')", "Some('z')");
+    assert_eq!(
+        output("class Sep {\n  const comma = ','\n}\nprint(Sep.comma)"),
+        ","
+    );
+    assert_eq!(output("let c = '😀'\nprint(\"got {c}\")"), "got 😀");
+}
+
+#[test]
+fn chars_compare_by_code_point_and_work_as_keys_and_patterns() {
+    prints("'a' < 'b'", "true");
+    prints("'a' == 'a'", "true");
+    prints("['c', 'a', 'b'].sorted()", "['a', 'b', 'c']");
+    prints("['x' = 1]['x']", "Some(1)");
+    assert_eq!(
+        output("match 'b' {\n  'a' => print(1)\n  'b' => print(2)\n  _ => print(3)\n}"),
+        "2"
+    );
+}
+
+#[test]
 fn and_and_or_skip_a_right_side_that_could_leave_the_function() {
     assert_eq!(
         output(
@@ -4155,6 +4180,123 @@ fn a_call_with_try_in_an_argument_still_runs_ref_indexes_and_values_in_order() {
         ),
         "idx\nval\n[6, 2]\nSome(1)"
     );
+}
+
+#[test]
+fn a_char_literal_holds_exactly_one_scalar_value() {
+    assert_eq!(first_error("let c = 'ab'"), "not_one_char");
+    assert_eq!(first_error("let c = ''"), "not_one_char");
+    assert_eq!(first_error("let c = '👍🏽'"), "not_one_char");
+    assert_eq!(first_error("let c = 'a"), "unclosed_char");
+}
+
+#[test]
+fn length_and_chars_count_unicode_scalar_values() {
+    prints("\"café👍🏽\".length()", "6");
+    prints("\"café\".chars()", "['c', 'a', 'f', 'é']");
+}
+
+#[test]
+fn indexing_a_string_gives_a_char_by_position_or_none() {
+    prints("\"café\"[3]", "Some('é')");
+    prints("\"café\"[4]", "None");
+    prints("\"café\"[-1]", "None");
+}
+
+#[test]
+fn slicing_a_string_clamps_to_its_length() {
+    prints("\"abcdef\"[1..3]", "bc");
+    prints("\"abcdef\"[1..=3]", "bcd");
+    prints("\"abc\"[1..10]", "bc");
+    prints("\"abc\"[5..9]", "");
+    prints("\"aé😀b\"[1..3]", "é😀");
+    prints("\"abc\"[1..4294967296]", "bc");
+    assert_eq!(
+        output("let start = 5000000000\nprint(\"abc\"[start..2] == \"\")"),
+        "true"
+    );
+}
+
+#[test]
+fn string_methods_search_split_and_pad() {
+    prints("\"hello\".startsWith(\"he\")", "true");
+    prints("\"hello\".endsWith(\"he\")", "false");
+    prints("\"héllo\".indexOf(\"llo\")", "Some(2)");
+    prints("\"hello\".indexOf(\"z\")", "None");
+    prints("\"a\\nb\\r\\nc\\n\".lines()", "[\"a\", \"b\", \"c\"]");
+    prints("\"ab\".repeat(3)", "ababab");
+    prints("\"7\".padStart(3, \"0\")", "007");
+    prints("\"ab\".padEnd(5, \"xy\") + \"|\"", "abxyx|");
+    prints("\"long\".padStart(2)", "long");
+    prints("\"héllo\".reversed()", "olléh");
+}
+
+#[test]
+fn char_methods_classify_and_change_case() {
+    prints("'é'.isLetter()", "true");
+    prints("'7'.isDigit()", "true");
+    prints("' '.isWhitespace()", "true");
+    prints("'é'.upper()", "É");
+    prints("'ß'.upper()", "ß");
+    prints("\"ß\".upper()", "SS");
+    prints("'A'.code()", "65");
+}
+
+#[test]
+fn to_string_matches_interpolation() {
+    for value in ["5", "(-2.5)", "1e21", "true", "\"hi\"", "'x'"] {
+        prints(&format!("{value}.toString() == \"{{{value}}}\""), "true");
+    }
+}
+
+#[test]
+fn fixed_rounds_the_exact_value_of_the_float() {
+    prints("3.14159.fixed(2)", "3.14");
+    prints("2.675.fixed(2)", "2.67");
+    prints("2.5.fixed(0)", "2");
+    prints("1.0.fixed(3)", "1.000");
+    prints("(0.0 / 0.0).fixed(2)", "NaN");
+    panics_with("print(1.5.fixed(-1))", "digits_out_of_range");
+    panics_with("print(1.0.fixed(70000))", "digits_out_of_range");
+    prints("(-0.0).abs()", "0.0");
+}
+
+#[test]
+fn math_methods_follow_the_number_rules() {
+    prints("(-3).abs()", "3");
+    prints("(-2.5).abs()", "2.5");
+    prints("2.0.sqrt()", "1.4142135623730951");
+    prints("(-1.0).sqrt()", "NaN");
+    prints("15.clamp(0, 10)", "10");
+    prints("(-0.5).clamp(0.0, 1.0)", "0.0");
+    prints("min(3, 7)", "3");
+    prints("max('a', 'z')", "z");
+    prints("Float.pi", "3.141592653589793");
+    panics_with(
+        "let n = -9223372036854775807 - 1\nprint(n.abs())",
+        "integer_overflow",
+    );
+}
+
+fn seeded(src: &str) -> String {
+    let mem = MemFiles(HashMap::from([("test.check".to_string(), src.to_string())]));
+    let mut out = Vec::new();
+    let report = run_program(
+        "test.check",
+        &mem,
+        false,
+        Some(42),
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+    );
+    finished(report, out, src)
+}
+
+#[test]
+fn random_gives_the_same_numbers_for_the_same_seed() {
+    let src = "var rolls: List<Int> = []\nfor _ in 0..8 {\n  rolls.push(random(1..=6))\n}\nprint(rolls)\nprint(randomFloat())";
+    assert_eq!(seeded(src), "[2, 2, 1, 1, 5, 1, 2, 3]\n0.3399310389170206");
+    panics_with("print(random(3..3))", "empty_random_range");
 }
 
 #[test]

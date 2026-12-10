@@ -43,9 +43,7 @@ impl Backend {
 
 fn dispatch(args: &[String]) -> ExitCode {
     match args {
-        [cmd, path] if cmd == "run" => run(path, Backend::Interpreter),
-        #[cfg(feature = "wasm")]
-        [cmd, flag, path] if cmd == "run" && flag == "--wasm" => run(path, Backend::Wasm),
+        [cmd, flags @ ..] if cmd == "run" => run_command(flags),
         [cmd, path] if cmd == "test" => test(Path::new(path), Backend::Interpreter),
         #[cfg(feature = "wasm")]
         [cmd, flag, path] if cmd == "test" && flag == "--wasm" => {
@@ -68,7 +66,7 @@ fn usage() -> ExitCode {
         ""
     };
     eprintln!(
-        "usage: check <path> | check run {wasm}<path> | check test {wasm}<folder> | check tidy <path> [--only style,error] [--dry-run] | check lsp"
+        "usage: check <path> | check run {wasm}[--seed <n>] <path> | check test {wasm}<folder> | check tidy <path> [--only style,error] [--dry-run] | check lsp"
     );
     ExitCode::from(2)
 }
@@ -140,17 +138,38 @@ fn render(report: &Report, errors_only: bool, color: bool) -> String {
     out
 }
 
-fn run(path: &str, backend: Backend) -> ExitCode {
+fn run_command(flags: &[String]) -> ExitCode {
+    let mut backend = Backend::Interpreter;
+    let mut seed = None;
+    let mut flags = flags.iter();
+    let path = loop {
+        match flags.next().map(String::as_str) {
+            #[cfg(feature = "wasm")]
+            Some("--wasm") => backend = Backend::Wasm,
+            Some("--seed") => match flags.next().and_then(|n| n.parse().ok()) {
+                Some(n) => seed = Some(n),
+                None => return usage(),
+            },
+            Some(path) if flags.len() == 0 => break path,
+            _ => return usage(),
+        }
+    };
+    run(path, backend, seed)
+}
+
+fn run(path: &str, backend: Backend, seed: Option<u64>) -> ExitCode {
     let Some(path) = entry(path) else {
         return ExitCode::FAILURE;
     };
     let report = match backend {
         Backend::Interpreter => {
             let mut input = io::stdin().lock();
-            run_program(&path, &Disk, false, &mut input, &mut io::stdout())
+            run_program(&path, &Disk, false, seed, &mut input, &mut io::stdout())
         }
         #[cfg(feature = "wasm")]
-        Backend::Wasm => check_wasm::run_program(&path, &Disk, false, io::stdin(), io::stdout()),
+        Backend::Wasm => {
+            check_wasm::run_program(&path, &Disk, false, seed, io::stdin(), io::stdout())
+        }
     };
     eprint!("{}", render(&report, false, color()));
     match report.outcome {
@@ -306,6 +325,8 @@ enum Tested {
     Skipped(String),
 }
 
+const TEST_SEED: u64 = 0;
+
 fn run_test(dir: &Path, backend: Backend) -> Result<Tested, String> {
     let file = test_file(dir)?;
     let path = file.display().to_string();
@@ -314,14 +335,22 @@ fn run_test(dir: &Path, backend: Backend) -> Result<Tested, String> {
         Backend::Interpreter => {
             let mut reader = BufReader::new(Cursor::new(input));
             let mut output = Vec::new();
-            let report = run_program(&path, &Disk, true, &mut reader, &mut output);
+            let report = run_program(
+                &path,
+                &Disk,
+                true,
+                Some(TEST_SEED),
+                &mut reader,
+                &mut output,
+            );
             (report, String::from_utf8_lossy(&output).to_string())
         }
         #[cfg(feature = "wasm")]
         Backend::Wasm => {
             let input = check_wasm::MemoryInputPipe::new(input);
             let output = check_wasm::MemoryOutputPipe::new(usize::MAX);
-            let report = check_wasm::run_program(&path, &Disk, true, input, output.clone());
+            let report =
+                check_wasm::run_program(&path, &Disk, true, Some(TEST_SEED), input, output.clone());
             (
                 report,
                 String::from_utf8_lossy(&output.contents()).to_string(),

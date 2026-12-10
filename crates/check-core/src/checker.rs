@@ -336,7 +336,7 @@ pub struct Checker<'s> {
 
 pub(crate) const RESERVED_NAMES: &[&str] = &["Maybe", "Some", "None", "Result", "Ok", "Err"];
 const MUTATING: &[&str] = &["push", "pop", "removeAt", "insert", "add", "remove"];
-pub(crate) const BUILT_IN_TYPES: &[&str] = &["String", "Int", "Float", "Bool"];
+pub(crate) const BUILT_IN_TYPES: &[&str] = &["String", "Int", "Float", "Bool", "Char"];
 pub(crate) const MAYBE: &str = "check.std.Maybe";
 pub const MAP: &str = "Map";
 pub const SET: &str = "Set";
@@ -787,6 +787,7 @@ impl Checker<'_> {
             "Int" => Ty::Int,
             "Float" => Ty::Float,
             "Bool" => Ty::Bool,
+            "Char" => Ty::Char,
             MAYBE => Ty::maybe(args.first().cloned().unwrap_or(Ty::Error)),
             "List" => Ty::list(args.first().cloned().unwrap_or(Ty::Error)),
             name => Ty::Named(name.to_string(), args.clone()),
@@ -1091,7 +1092,7 @@ impl Checker<'_> {
 
     fn non_constant<'e>(&self, e: &'e Expr, owner: &str) -> Option<&'e Expr> {
         match &e.kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => None,
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) => None,
             ExprKind::Str(segs) => segs.iter().find_map(|s| match s {
                 StrSeg::Expr(x) => self.non_constant(x, owner),
                 StrSeg::Text(_) => None,
@@ -1129,6 +1130,7 @@ impl Checker<'_> {
                 "Int" => Ty::Int,
                 "Float" => Ty::Float,
                 "Bool" => Ty::Bool,
+                "Char" => Ty::Char,
                 "String" => Ty::Str,
                 "Void" => Ty::Void,
                 "Never" => Ty::Never,
@@ -1385,6 +1387,7 @@ impl Checker<'_> {
             Ty::Int => "Int".to_string(),
             Ty::Float => "Float".to_string(),
             Ty::Bool => "Bool".to_string(),
+            Ty::Char => "Char".to_string(),
             Ty::Str => "String".to_string(),
             Ty::List(_) => "List".to_string(),
             Ty::Maybe(_) => MAYBE.to_string(),
@@ -1524,6 +1527,7 @@ impl Checker<'_> {
                 "Int" => Ty::Int,
                 "Float" => Ty::Float,
                 "Bool" => Ty::Bool,
+                "Char" => Ty::Char,
                 "String" => Ty::Str,
                 MAYBE => Ty::maybe(params[0].clone()),
                 "List" => Ty::list(params[0].clone()),
@@ -2075,6 +2079,7 @@ impl Checker<'_> {
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
+            | ExprKind::Char(_)
             | ExprKind::Str(_)
             | ExprKind::Name(_)
             | ExprKind::This
@@ -2554,7 +2559,7 @@ impl Checker<'_> {
     fn is_key(&mut self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         let ty = self.subst.shallow(ty);
         match &ty {
-            Ty::Int | Ty::Str | Ty::Bool | Ty::Error => true,
+            Ty::Int | Ty::Str | Ty::Bool | Ty::Char | Ty::Error => true,
             // A type parameter used as a key becomes a key type, checked where it's filled in.
             Ty::Param(p) => match self.bounds.get_mut(p) {
                 Some(bounds) => {
@@ -2863,6 +2868,7 @@ impl Checker<'_> {
             ExprKind::Int(_) => Ty::Int,
             ExprKind::Float(_) => Ty::Float,
             ExprKind::Bool(_) => Ty::Bool,
+            ExprKind::Char(_) => Ty::Char,
             ExprKind::Str(segs) if self.json => self.json_string(expr, segs, expected),
             ExprKind::Str(segs) => {
                 for seg in segs {
@@ -3826,6 +3832,7 @@ impl Checker<'_> {
                     widen(self);
                     Ty::Bool
                 } else if (a == Ty::Str && b == Ty::Str)
+                    || (a == Ty::Char && b == Ty::Char)
                     || (self.subst.unify(&a, &b) && self.implements(&a, &Ty::named(COMPARABLE)))
                 {
                     Ty::Bool
@@ -4361,6 +4368,15 @@ impl Checker<'_> {
                 self.error(Code::type_mismatch, index.span);
             }
             return Ty::maybe(lt);
+        }
+        if lt == Ty::Str {
+            let it = self.expr(index, None);
+            return match self.subst.shallow(&it) {
+                Ty::Int => Ty::maybe(Ty::Char),
+                Ty::Range => Ty::Str,
+                Ty::Error => Ty::Error,
+                _ => self.error(Code::type_mismatch, index.span),
+            };
         }
         let key = match &lt {
             Ty::Named(n, a) if n == MAP => a[0].clone(),

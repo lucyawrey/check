@@ -19,10 +19,12 @@ pub enum Panic {
     ConstCycle,
     ForRefElementGone,
     RefChangedElsewhere,
+    EmptyRandomRange,
+    DigitsOutOfRange,
 }
 
 impl Panic {
-    pub const ALL: [Panic; 13] = [
+    pub const ALL: [Panic; 15] = [
         Panic::IntegerOverflow,
         Panic::DivisionByZero,
         Panic::NegativeExponent,
@@ -36,6 +38,8 @@ impl Panic {
         Panic::ConstCycle,
         Panic::ForRefElementGone,
         Panic::RefChangedElsewhere,
+        Panic::EmptyRandomRange,
+        Panic::DigitsOutOfRange,
     ];
 }
 
@@ -146,21 +150,115 @@ pub fn float_text(f: f64) -> String {
     }
 }
 
+pub fn fixed(f: f64, digits: i64) -> Result<String, Panic> {
+    let digits = u16::try_from(digits).map_err(|_| Panic::DigitsOutOfRange)? as usize;
+    if !f.is_finite() {
+        return Ok(float_text(f));
+    }
+    Ok(format!("{f:.digits$}"))
+}
+
+pub fn char_upper(c: char) -> char {
+    one_char(c.to_uppercase()).unwrap_or(c)
+}
+
+pub fn char_lower(c: char) -> char {
+    one_char(c.to_lowercase()).unwrap_or(c)
+}
+
+fn one_char(mut chars: impl Iterator<Item = char>) -> Option<char> {
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
+pub fn char_count(s: &str) -> i64 {
+    s.chars().count() as i64
+}
+
+pub fn char_at(s: &str, i: i64) -> Option<char> {
+    s.chars().nth(usize::try_from(i).ok()?)
+}
+
+pub fn index_of(s: &str, part: &str) -> Option<i64> {
+    s.find(part).map(|byte| char_count(&s[..byte]))
+}
+
+pub fn slice(s: &str, start: i64, end: i64, inclusive: bool) -> &str {
+    let end = if inclusive {
+        end.saturating_add(1)
+    } else {
+        end
+    };
+    let byte_at = |n: i64| {
+        let n = usize::try_from(n.max(0)).unwrap_or(usize::MAX);
+        s.char_indices().nth(n).map_or(s.len(), |(byte, _)| byte)
+    };
+    let (start, end) = (byte_at(start), byte_at(end));
+    if start >= end { "" } else { &s[start..end] }
+}
+
+pub struct Random(u64);
+
+impl Random {
+    pub const fn new(seed: u64) -> Random {
+        Random(seed)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn int(&mut self, lo: i64, hi: i64, inclusive: bool) -> Result<i64, Panic> {
+        let span = (hi as i128) - (lo as i128) + inclusive as i128;
+        if span <= 0 {
+            return Err(Panic::EmptyRandomRange);
+        }
+        let offset = (self.next() as u128 % span as u128) as i128;
+        Ok((lo as i128 + offset) as i64)
+    }
+
+    pub fn float(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
 pub fn quote(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            '\0' => out.push_str("\\0"),
-            '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '{' => out.push_str("\\{"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:X}}}", c as u32)),
-            c => out.push(c),
+            c => push_escaped(&mut out, c),
         }
     }
     out.push('"');
     out
+}
+
+pub fn quote_char(c: char) -> String {
+    let mut out = String::from("'");
+    match c {
+        '\'' => out.push_str("\\'"),
+        c => push_escaped(&mut out, c),
+    }
+    out.push('\'');
+    out
+}
+
+fn push_escaped(out: &mut String, c: char) {
+    match c {
+        '\n' => out.push_str("\\n"),
+        '\t' => out.push_str("\\t"),
+        '\r' => out.push_str("\\r"),
+        '\0' => out.push_str("\\0"),
+        '\\' => out.push_str("\\\\"),
+        c if c.is_control() => out.push_str(&format!("\\u{{{:X}}}", c as u32)),
+        c => out.push(c),
+    }
 }

@@ -11,6 +11,7 @@ use crate::value::{Record, Value};
 pub struct Io<'a> {
     pub input: &'a mut dyn BufRead,
     pub output: &'a mut dyn Write,
+    pub random: &'a mut check_runtime::Random,
 }
 
 pub type HostFn = fn(&mut Io, Vec<Value>, Span) -> Result<Value, Flow>;
@@ -18,6 +19,16 @@ pub type HostFn = fn(&mut Io, Vec<Value>, Span) -> Result<Value, Flow>;
 pub const FUNCTIONS: &[(&str, HostFn)] = &[
     ("check.std.panic", stop),
     ("check.cli.input", input),
+    ("check.cli.random", |io, a, span| match a[0] {
+        Value::Range(lo, hi, inclusive) => match io.random.int(lo, hi, inclusive) {
+            Ok(n) => Ok(Value::Int(n)),
+            Err(p) => panic(crate::interp::panic_code(p), span),
+        },
+        _ => Ok(Value::Void),
+    }),
+    ("check.cli.randomFloat", |io, _, _| {
+        Ok(Value::Float(io.random.float()))
+    }),
     ("String.upper", |_, a, _| {
         Ok(Value::Str(text(&a[0]).to_uppercase().into()))
     }),
@@ -37,6 +48,63 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
         Ok(Value::Bool(text(&a[0]).contains(text(&a[1]))))
     }),
     ("String.split", split),
+    ("String.length", |_, a, _| {
+        Ok(Value::Int(check_runtime::char_count(text(&a[0]))))
+    }),
+    ("String.chars", |_, a, _| {
+        let chars = text(&a[0]).chars().map(Value::Char).collect();
+        Ok(Value::List(Rc::new(chars)))
+    }),
+    ("String.startsWith", |_, a, _| {
+        Ok(Value::Bool(text(&a[0]).starts_with(text(&a[1]))))
+    }),
+    ("String.endsWith", |_, a, _| {
+        Ok(Value::Bool(text(&a[0]).ends_with(text(&a[1]))))
+    }),
+    ("String.indexOf", |_, a, _| {
+        let found = check_runtime::index_of(text(&a[0]), text(&a[1]));
+        Ok(maybe(found.map(Value::Int)))
+    }),
+    ("String.lines", |_, a, _| {
+        let lines = text(&a[0]).lines().map(|l| Value::Str(l.into())).collect();
+        Ok(Value::List(Rc::new(lines)))
+    }),
+    ("Char.isDigit", |_, a, _| {
+        Ok(Value::Bool(char(&a[0]).is_ascii_digit()))
+    }),
+    ("Char.isLetter", |_, a, _| {
+        Ok(Value::Bool(char(&a[0]).is_alphabetic()))
+    }),
+    ("Char.isWhitespace", |_, a, _| {
+        Ok(Value::Bool(char(&a[0]).is_whitespace()))
+    }),
+    ("Char.upper", |_, a, _| {
+        Ok(Value::Char(check_runtime::char_upper(char(&a[0]))))
+    }),
+    ("Char.lower", |_, a, _| {
+        Ok(Value::Char(check_runtime::char_lower(char(&a[0]))))
+    }),
+    ("Char.code", |_, a, _| Ok(Value::Int(char(&a[0]) as i64))),
+    ("Char.toString", |_, a, _| {
+        Ok(Value::Str(char(&a[0]).to_string().into()))
+    }),
+    ("Char.compare", compare),
+    ("Int.toString", |_, a, _| Ok(Value::Str(a[0].code().into()))),
+    ("Float.toString", |_, a, _| {
+        Ok(Value::Str(a[0].code().into()))
+    }),
+    ("Float.sqrt", |_, a, _| {
+        Ok(Value::Float(float(&a[0]).sqrt()))
+    }),
+    ("Float.fixed", |_, a, span| {
+        let Value::Int(digits) = a[1] else {
+            return Ok(Value::Void);
+        };
+        match check_runtime::fixed(float(&a[0]), digits) {
+            Ok(text) => Ok(Value::Str(text.into())),
+            Err(p) => panic(crate::interp::panic_code(p), span),
+        }
+    }),
     ("Int.compare", compare),
     ("Float.compare", compare),
     ("String.compare", compare),
@@ -100,6 +168,20 @@ fn text(v: &Value) -> &str {
     match v {
         Value::Str(s) => s,
         _ => "",
+    }
+}
+
+fn float(v: &Value) -> f64 {
+    match v {
+        Value::Float(f) => *f,
+        _ => 0.0,
+    }
+}
+
+fn char(v: &Value) -> char {
+    match v {
+        Value::Char(c) => *c,
+        _ => '\0',
     }
 }
 

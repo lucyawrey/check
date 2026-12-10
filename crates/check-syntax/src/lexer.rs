@@ -4,6 +4,7 @@ use crate::diag::{Code, Diagnostic, Edit, Span};
 pub enum Tok {
     Int(i64),
     Float(f64),
+    Char(char),
     Str(Vec<StrPart>),
     Ident(String),
     Kw(&'static str),
@@ -195,6 +196,7 @@ impl Lexer<'_> {
                 }
                 b'0'..=b'9' => out.push(self.number()),
                 b'"' => out.push(self.string(false)),
+                b'\'' => out.push(self.char_literal()),
                 b'r' if self.peek(1) == b'"' => {
                     self.pos += 1;
                     out.push(self.string(true));
@@ -423,6 +425,41 @@ impl Lexer<'_> {
         }
     }
 
+    fn char_literal(&mut self) -> Token {
+        let start = self.pos;
+        self.pos += 1;
+        let mut text = String::new();
+        loop {
+            if self.pos >= self.src.len() || self.peek(0) == b'\n' {
+                self.error(Code::unclosed_char, start);
+                break;
+            }
+            if self.peek(0) == b'\'' {
+                self.pos += 1;
+                break;
+            }
+            if self.peek(0) == b'\\' {
+                self.escape(&mut text);
+            } else {
+                let ch = self.text[self.pos..].chars().next().unwrap_or('\0');
+                text.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        let mut chars = text.chars();
+        let ch = match (chars.next(), chars.next()) {
+            (Some(ch), None) => ch,
+            _ => {
+                self.error(Code::not_one_char, start);
+                '\0'
+            }
+        };
+        Token {
+            tok: Tok::Char(ch),
+            span: self.span(start),
+        }
+    }
+
     fn escape(&mut self, text: &mut String) {
         let start = self.pos;
         self.pos += 1;
@@ -435,6 +472,7 @@ impl Lexer<'_> {
             b'0' => '\0',
             b'\\' => '\\',
             b'"' => '"',
+            b'\'' => '\'',
             b'{' => '{',
             b'u' if self.peek(0) == b'{' => {
                 let open = self.pos + 1;
