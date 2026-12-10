@@ -812,7 +812,7 @@ fn or_patterns_with_names_for_ref_values_and_external_function_values_behave_the
     same(
         "enum E { A(n: Int), B(n: Int), C }\nfor e in [E.A(1), E.B(2), E.C] {\n  match e {\n    A(n) | B(n) => print(n)\n    C => print(\"c\")\n  }\n}\n\
          var xs = [1, 2, 3]\nlet found = for ref x in xs {\n  x *= 10\n  if x == 20 { break x }\n}\nprint(\"{found} {xs}\")\n\
-         func nothing() { print(\"n\") }\nlet v = nothing()\nlet ask = input\nprint(ask(\"> \"))\nlet stop = panic\nfunc go() {\n  stop(\"x\")\n}\ngo()",
+         let ask = input\nprint(ask(\"> \"))\nlet stop = panic\nfunc go() {\n  stop(\"x\")\n}\ngo()",
     );
 }
 

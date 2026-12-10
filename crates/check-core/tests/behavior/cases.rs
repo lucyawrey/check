@@ -3005,6 +3005,17 @@ fn until_its_last_use_a_ref_binding_is_the_only_way_to_its_target() {
 }
 
 #[test]
+fn a_let_needs_a_value_to_name() {
+    for src in [
+        "func nothing() {}\nlet v = nothing()",
+        "var v = print(\"hi\")",
+        "func f() {\n  let v = print(\"hi\")\n}",
+    ] {
+        assert_eq!(first_error(src), "no_value_to_bind", "{src}");
+    }
+}
+
+#[test]
 fn a_ref_binding_needs_a_var_place() {
     assert_eq!(
         first_error(&format!("{GAME}let game = Game([], 0)\nref s = game.score")),

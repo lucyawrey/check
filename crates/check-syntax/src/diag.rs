@@ -99,6 +99,7 @@ codes! {
     try_error_mismatch,
     assign_to_let,
     assign_to_captured,
+    no_value_to_bind,
     overlapping_ref,
     ref_default,
     ref_func_as_value,

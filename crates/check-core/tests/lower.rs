@@ -1,4 +1,4 @@
-use check_core::diag::{Code, Diagnostic, Severity};
+use check_core::diag::{Diagnostic, Severity};
 use check_core::ir::Program;
 use check_core::{Checked, check_source, lower::lower};
 
@@ -12,25 +12,10 @@ fn lowered(src: &str) -> (Result<Program, Diagnostic>, Checked) {
     )
 }
 
-fn unsupported_text(src: &str) -> String {
-    let (result, checked) = lowered(src);
-    let d = result.err().expect("an unsupported error");
-    assert_eq!(d.code, Code::wasm_unsupported);
-    checked.sources.text(d.span).to_string()
-}
-
 #[test]
 fn lowers_only_the_functions_the_program_reaches() {
     let src = "func unused() => [1, 2]\nfunc twice(n: Int) => n * 2\nfunc four() => twice(2)\nprint(four())";
     let program = lowered(src).0.expect("lowers");
     let names: Vec<&str> = program.funcs.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["main", "four", "twice"]);
-}
-
-#[test]
-fn points_at_the_first_unsupported_expression() {
-    assert_eq!(
-        unsupported_text("func nothing() {}\nlet v = nothing()\nprint(v)"),
-        "v"
-    );
 }

@@ -1936,6 +1936,9 @@ impl Checker<'_> {
                     self.diags.push(d);
                 }
                 let actual = self.expr(value, declared.as_ref());
+                if self.subst.shallow(&actual) == Ty::Void {
+                    self.error(Code::no_value_to_bind, value.span);
+                }
                 let ty = match declared {
                     Some(d) => {
                         self.expect(value, &actual, &d);

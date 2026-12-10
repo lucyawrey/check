@@ -64,6 +64,7 @@ try_maybe_in_result = "[This function returns a Result, so `try` on a Maybe need
 try_error_mismatch = "[This error type doesn't match the one the function returns]"
 assign_to_let = "[This is a `let`, so it can't be changed: declare it with `var`]"
 assign_to_captured = "[A lambda captured this variable, so it can't be changed]"
+no_value_to_bind = "[This has no value, so there's nothing to name]"
 overlapping_ref = "[Two arguments of this call point to the same place]"
 ref_default = "[A `ref` parameter can't have a default]"
 ref_func_as_value = "[A function with `ref` or `shared` parameters can't be used as a value]"
