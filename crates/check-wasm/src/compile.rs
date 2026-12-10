@@ -309,6 +309,13 @@ impl<'p> Gen<'p> {
         )
     }
 
+    fn boxed_str(&self, ty: &Ty) -> Option<usize> {
+        let boxed = Ty::Named(BOXED.to_string(), vec![Ty::Str]);
+        let implemented = self.implementers(ty)?.contains(&boxed);
+        let id = self.type_ids.get(&Show(&boxed).to_string())?;
+        (implemented && self.user_text(&Ty::Str).is_none()).then_some(*id)
+    }
+
     fn unbox(&mut self, ty: &Ty) -> Ty {
         match ty {
             Ty::Named(name, args) if name == BOXED => {
@@ -798,9 +805,15 @@ impl<'p> Gen<'p> {
                 .return_()
                 .end();
         };
-        let mut f = self.f();
-        f.local_get(0).local_get(1).i32_eq();
-        f.if_(BlockType::Empty).i32_const(1).return_().end();
+        let identity_equal = match ty {
+            Ty::Named(name, _) => name == MAP || name == SET,
+            ty => matches!(ty, Ty::List(_) | Ty::Maybe(_) | Ty::Str | Ty::Func(..)),
+        };
+        if identity_equal {
+            let mut f = self.f();
+            f.local_get(0).local_get(1).i32_eq();
+            f.if_(BlockType::Empty).i32_const(1).return_().end();
+        }
         match ty {
             ty if self.implementers(ty).is_some() => {
                 let mut f = self.f();
@@ -1397,7 +1410,17 @@ impl<'p> Gen<'p> {
         }
     }
 
+    fn user_text(&self, ty: &Ty) -> Option<u32> {
+        let func = self.program.to_string.get(&Show(ty).to_string())?;
+        Some(self.base + *func as u32)
+    }
+
     fn text_code(&mut self, ty: &Ty) {
+        if let Some(func) = self.user_text(ty) {
+            self.retain(ty);
+            self.f().call(func);
+            return;
+        }
         match ty {
             Ty::Int => self.call_rt("check_int_text"),
             Ty::Float => self.call_rt("check_float_text"),
@@ -1461,6 +1484,29 @@ impl<'p> Gen<'p> {
             ExprKind::Text(x) => {
                 self.expr(x)?;
                 match &x.ty {
+                    ty if self.user_text(ty).is_some() => {
+                        let func = self.user_text(ty).expect("a toString");
+                        self.f().call(func);
+                    }
+                    ty if self.boxed_str(ty).is_some() => {
+                        let id = self.boxed_str(ty).expect("a boxed String");
+                        let v = self.set_temp(ty);
+                        self.f()
+                            .local_get(v)
+                            .i32_load(word(4))
+                            .i32_const(id as i32)
+                            .i32_eq();
+                        self.f().if_(BlockType::Result(ValType::I32));
+                        self.f().local_get(v);
+                        self.load(&Ty::Str, field_offset(0));
+                        self.retain(&Ty::Str);
+                        self.f().else_();
+                        self.f().local_get(v);
+                        self.text_code(ty);
+                        self.f().end();
+                        self.release_local(v, ty);
+                        self.free.push(v);
+                    }
                     Ty::Int => self.call_rt("check_int_text"),
                     Ty::Float => self.call_rt("check_float_text"),
                     Ty::Bool => self.call_rt("check_bool_text"),
@@ -1533,8 +1579,19 @@ impl<'p> Gen<'p> {
                 for arg in args {
                     self.expr(arg)?;
                 }
-                self.at(e.span);
                 let mut tys: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();
+                if let ("json_parse" | "data_parse", Ty::Named(_, parts)) = (name.as_str(), &e.ty) {
+                    for ty in [&e.ty, &parts[0], &parts[1]] {
+                        let id = self
+                            .type_ids
+                            .get(&Show(ty).to_string())
+                            .copied()
+                            .unwrap_or(0);
+                        self.f().i32_const(id as i32);
+                        tys.push(Ty::Bool);
+                    }
+                }
+                self.at(e.span);
                 tys.push(Ty::Bool);
                 self.borrowing(func, &tys);
             }
@@ -2085,21 +2142,21 @@ impl<'p> Gen<'p> {
                 Arg::Ref(place) => {
                     let target = self.walk(place, &temps);
                     self.load_slot(target, place.ty());
-                    let global = matches!(place.root, Root::Global(_));
-                    if global {
-                        // The callee can read the global, so it stays in place and the callee gets a shared copy.
+                    let reachable =
+                        matches!(place.root, Root::Global(_)) || self.through_shared(place);
+                    if reachable {
+                        // The callee can reach a global or a shared object another way, so the value stays in place and the callee gets a shared copy.
                         self.retain(place.ty());
                     } else if is_ptr(place.ty()) {
                         self.f().i32_const(0);
                         self.store_raw_from_stack(target, place.ty());
                     }
-                    let before = (global || (!is_ptr(place.ty()) && self.through_shared(place)))
-                        .then(|| {
-                            self.retain(place.ty());
-                            let t = self.temp(slot(place.ty()));
-                            self.f().local_tee(t);
-                            t
-                        });
+                    let before = reachable.then(|| {
+                        self.retain(place.ty());
+                        let t = self.temp(slot(place.ty()));
+                        self.f().local_tee(t);
+                        t
+                    });
                     self.free_slot(target);
                     written.push((place, temps, before));
                 }

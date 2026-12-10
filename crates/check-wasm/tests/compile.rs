@@ -788,3 +788,21 @@ fn loops_with_values_and_try_on_void_functions_behave_the_same() {
          func greet() {\n  let name = try input(\"name: \")\n  print(\"hi {name}\")\n}\ntry greet()\nprint(\"done\")",
     );
 }
+
+#[test]
+fn review_fixes_behave_the_same() {
+    same(
+        "interface Shape: Printable {\n  func area() -> Float\n}\n\
+         implement Shape for Int {\n  func area() -> Float { 3.0 }\n  func toString() -> String { \"I!\" }\n}\n\
+         interface Named {\n  func name() -> String\n}\nimplement Named for String { func name() -> String { this } }\n\
+         implement Named for ParseError { func name() -> String { \"at {this.line}\" } }\n\
+         class G {\n  const s: Shape = 3\n}\nclass P(x: Float)\n\
+         func t(s: String) -> String {\n  print(s)\n  s\n}\n\
+         print(5)\nprint([5])\nprint(\"{5}\")\nlet n: Named = \"x\"\nprint(n)\nprint(\"{n}\")\nprint([n])\nprint(G.s.area())\n\
+         let p = P(0.0 / 0.0)\nprint(p == p)\nprint([p] == [p])\n\
+         print(t(\"hello\").replace(new = t(\"y\"), old = t(\"l\")))\n\
+         match Json.parse(\"[\") {\n  Ok(d) => print(d)\n  Err(e) {\n    let i: Named = e\n    print(i.name())\n  }\n}\n\
+         shared class Box(var items: List<Int>)\nlet b = Box([1, 2])\nfunc f(ref xs: List<Int>) {\n  print(b.items)\n  xs.push(3)\n}\n\
+         func run() {\n  let local = b\n  f(local.items)\n  print(b.items)\n}\nrun()",
+    );
+}

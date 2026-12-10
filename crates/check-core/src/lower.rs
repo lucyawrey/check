@@ -583,14 +583,25 @@ impl<'a> Lowerer<'a> {
     }
 
     fn text(&mut self, e: Expr) -> Lowered<Expr> {
-        if e.ty == Ty::Str {
+        self.printable(&e.ty, e.span, &mut HashSet::new())?;
+        if e.ty == Ty::Str && !self.to_string.contains_key(&Show(&e.ty).to_string()) {
             return Ok(e);
         }
-        self.printable(&e.ty, e.span, &mut HashSet::new())?;
         Ok(expr(Ty::Str, e.span, ExprKind::Text(Box::new(e))))
     }
 
     fn printable(&mut self, ty: &Ty, span: Span, seen: &mut HashSet<String>) -> Lowered<()> {
+        let shown = Show(ty).to_string();
+        let built_in = !matches!(ty, Ty::Named(..));
+        if built_in
+            && (self.info.implements.get(type_name(ty))).is_some_and(|i| i.contains(PRINTABLE))
+        {
+            if !self.to_string.contains_key(&shown) {
+                let id = self.method_instance(ty, "toString", span)?;
+                self.to_string.insert(shown, id);
+            }
+            return Ok(());
+        }
         let fields: Vec<Ty> = match ty {
             Ty::Range => Vec::new(),
             Ty::Maybe(inner) | Ty::List(inner) => vec![(**inner).clone()],
@@ -2083,6 +2094,10 @@ impl<'a> Lowerer<'a> {
         let (id, type_args) = self.func_id(decl, e.id, Some(this_ty), e.span)?;
         let params = self.params_of(decl, &type_args);
         let (mut prelude, rest) = self.args(params, args, &type_args, e.span)?;
+        let this = match this {
+            Arg::Value(v) => Arg::Value(self.hoisted(vec![v], &mut prelude).remove(0)),
+            this => this,
+        };
         prelude.splice(0..0, lets);
         let mut lowered = vec![this];
         lowered.extend(rest);
@@ -2102,7 +2117,8 @@ impl<'a> Lowerer<'a> {
         };
         let this = deref(self.recv_value(recv)?);
         let params = self.params_of(decl, &HashMap::new());
-        let (prelude, rest) = self.args(params, args, &HashMap::new(), e.span)?;
+        let (mut prelude, rest) = self.args(params, args, &HashMap::new(), e.span)?;
+        let this = self.hoisted(vec![this], &mut prelude).remove(0);
         let mut params = Vec::new();
         for arg in &rest {
             match arg {
@@ -2114,6 +2130,23 @@ impl<'a> Lowerer<'a> {
         let mut lowered = vec![Arg::Value(this)];
         lowered.extend(rest);
         Ok(self.sequenced_call(e, prelude, id, lowered))
+    }
+
+    fn hoisted(&mut self, values: Vec<Expr>, prelude: &mut Vec<Expr>) -> Vec<Expr> {
+        if prelude.is_empty() {
+            return values;
+        }
+        let mut lets = Vec::new();
+        let reads = (values.into_iter())
+            .map(|value| {
+                let (ty, span) = (value.ty.clone(), value.span);
+                let at = self.local(ty.clone());
+                lets.push(expr(Ty::Void, span, ExprKind::Let(at, Box::new(value))));
+                expr(ty, span, ExprKind::Local(at))
+            })
+            .collect();
+        prelude.splice(0..0, lets);
+        reads
     }
 
     fn ordering(
@@ -2183,6 +2216,9 @@ impl<'a> Lowerer<'a> {
                 if let Some(c) = self.info.coercions.get(&decl.id) {
                     if c.to_float {
                         ty = Ty::Float;
+                    }
+                    if let Some(target) = &c.to_interface {
+                        ty = target.clone();
                     }
                     for _ in 0..c.wraps {
                         ty = Ty::maybe(ty);
@@ -3158,13 +3194,14 @@ impl<'a> Lowerer<'a> {
         &mut self,
         e: &'a ast::Expr,
         decl: &'a FuncDecl,
-        mut values: Vec<Expr>,
+        values: Vec<Expr>,
         args: &'a [ast::Arg],
         type_args: &HashMap<String, Ty>,
     ) -> Lowered<ExprKind> {
         let span = e.span;
         let params = self.params_of(decl, type_args);
-        let (prelude, args) = self.args(params, args, type_args, span)?;
+        let (mut prelude, args) = self.args(params, args, type_args, span)?;
+        let mut values = self.hoisted(values, &mut prelude);
         for arg in args {
             match arg {
                 Arg::Value(v) => values.push(v),
