@@ -136,6 +136,7 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Bool(bool),
+    Char(char),
     Str(Rc<str>),
     List(Rc<Vec<Value>>),
     /// Entries in insertion order.
@@ -166,6 +167,7 @@ impl Hash for Value {
         match self {
             Value::Int(n) => n.hash(state),
             Value::Bool(b) => b.hash(state),
+            Value::Char(c) => c.hash(state),
             Value::Str(s) => s.hash(state),
             Value::Some(v) => v.hash(state),
             Value::Cell(v) => v.borrow().hash(state),
@@ -194,6 +196,7 @@ impl Value {
                 (*a as f64) == *b
             }
             (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Char(a), Value::Char(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::List(a), Value::List(b)) => a == b,
             (Value::Map(a), Value::Map(b)) => a == b,
@@ -243,6 +246,7 @@ impl Value {
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
             (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
             (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
+            (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
             _ => None,
         }
     }
@@ -253,6 +257,7 @@ impl Value {
             Value::Int(_) => "Int".into(),
             Value::Float(_) => "Float".into(),
             Value::Bool(_) => "Bool".into(),
+            Value::Char(_) => "Char".into(),
             Value::Str(_) => "String".into(),
             Value::List(_) => "List".into(),
             Value::Map(_) => MAP.into(),
@@ -269,6 +274,7 @@ impl Value {
     pub fn display(&self) -> String {
         match self {
             Value::Str(s) => s.to_string(),
+            Value::Char(c) => c.to_string(),
             other => other.code(),
         }
     }
@@ -290,6 +296,7 @@ impl Value {
             Value::Int(n) => out.push_str(&n.to_string()),
             Value::Float(f) => out.push_str(&check_runtime::float_text(*f)),
             Value::Bool(b) => out.push_str(&b.to_string()),
+            Value::Char(c) => out.push_str(&check_runtime::quote_char(*c)),
             Value::Str(s) => out.push_str(&check_runtime::quote(s)),
             Value::List(items) => done(write_items(out, "[", items.iter(), "]", field)),
             Value::Map(entries) => done(write_map(out, entries.iter(), field)),

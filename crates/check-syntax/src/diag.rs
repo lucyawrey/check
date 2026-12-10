@@ -45,6 +45,8 @@ macro_rules! codes {
 codes! {
     unknown_character,
     unclosed_string,
+    unclosed_char,
+    not_one_char,
     unknown_escape,
     unclosed_interpolation,
     leading_zero,

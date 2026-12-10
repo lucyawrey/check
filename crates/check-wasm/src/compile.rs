@@ -136,7 +136,7 @@ fn val(ty: &Ty) -> Option<ValType> {
     match ty {
         Ty::Int => Some(ValType::I64),
         Ty::Float => Some(ValType::F64),
-        Ty::Bool => Some(ValType::I32),
+        Ty::Bool | Ty::Char => Some(ValType::I32),
         ty if is_ptr(ty) => Some(ValType::I32),
         _ => None,
     }
@@ -1137,7 +1137,7 @@ impl<'p> Gen<'p> {
         };
         match ty {
             Ty::Int => _ = self.f().local_get(0),
-            Ty::Bool => _ = self.f().local_get(0).i64_extend_i32_u(),
+            Ty::Bool | Ty::Char => _ = self.f().local_get(0).i64_extend_i32_u(),
             Ty::Str => {
                 self.f().local_get(0);
                 self.call_rt("check_str_hash");
@@ -1425,6 +1425,7 @@ impl<'p> Gen<'p> {
             Ty::Int => self.call_rt("check_int_text"),
             Ty::Float => self.call_rt("check_float_text"),
             Ty::Bool => self.call_rt("check_bool_text"),
+            Ty::Char => self.call_rt("check_char_quote"),
             Ty::Str => self.call_rt("check_str_quote"),
             _ => self.call_helper(Helper::Text(ty.clone())),
         }
@@ -1434,7 +1435,7 @@ impl<'p> Gen<'p> {
         match ty {
             Ty::Int => _ = self.f().i64_eq(),
             Ty::Float => _ = self.f().f64_eq(),
-            Ty::Bool => _ = self.f().i32_eq(),
+            Ty::Bool | Ty::Char => _ = self.f().i32_eq(),
             Ty::Str => self.call_rt("check_str_eq"),
             _ => self.call_helper(Helper::Eq(ty.clone())),
         }
@@ -1450,6 +1451,9 @@ impl<'p> Gen<'p> {
             }
             ExprKind::Bool(b) => {
                 self.f().i32_const(*b as i32);
+            }
+            ExprKind::Char(c) => {
+                self.f().i32_const(*c as i32);
             }
             ExprKind::Str(text) => self.literal(text),
             ExprKind::Local(i) => {
@@ -1510,6 +1514,7 @@ impl<'p> Gen<'p> {
                     Ty::Int => self.call_rt("check_int_text"),
                     Ty::Float => self.call_rt("check_float_text"),
                     Ty::Bool => self.call_rt("check_bool_text"),
+                    Ty::Char => self.call_rt("check_char_text"),
                     ty if is_ptr(ty) => {
                         let func = self.helper_func(Helper::Text(ty.clone()));
                         self.borrowing(func, std::slice::from_ref(ty));
@@ -2473,8 +2478,12 @@ impl<'p> Gen<'p> {
             (Ty::Float, Gt) => _ = self.f().f64_gt(),
             (Ty::Float, Le) => _ = self.f().f64_le(),
             (Ty::Float, Ge) => _ = self.f().f64_ge(),
-            (Ty::Bool, Eq) => _ = self.f().i32_eq(),
-            (Ty::Bool, Ne) => _ = self.f().i32_ne(),
+            (Ty::Bool | Ty::Char, Eq) => _ = self.f().i32_eq(),
+            (Ty::Bool | Ty::Char, Ne) => _ = self.f().i32_ne(),
+            (Ty::Char, Lt) => _ = self.f().i32_lt_u(),
+            (Ty::Char, Gt) => _ = self.f().i32_gt_u(),
+            (Ty::Char, Le) => _ = self.f().i32_le_u(),
+            (Ty::Char, Ge) => _ = self.f().i32_ge_u(),
             (Ty::Str, Add) => self.borrowing_rt("check_concat", &[Ty::Str, Ty::Str]),
             (Ty::Str, Lt | Gt | Le | Ge) => {
                 self.borrowing_rt("check_str_cmp", &[Ty::Str, Ty::Str]);

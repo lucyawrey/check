@@ -10,6 +10,8 @@ fix_all_title = "[Fix everything tidy can fix in this file]"
 // Diagnostics
 unknown_character = "[This character isn't part of Check]"
 unclosed_string = "[This string has no closing quote]"
+unclosed_char = "[This Char has no closing quote]"
+not_one_char = "[A Char literal holds exactly one character]"
 unknown_escape = "[This escape isn't one Check knows]"
 unclosed_interpolation = "[This `{` in a string has no closing `}`, or nothing inside it]"
 leading_zero = "[Numbers can't start with 0 followed by more digits]"

@@ -701,7 +701,7 @@ impl Interpreter<'_> {
                 let inner = r.borrow().clone();
                 self.write_text(&inner, quoted, span, out)
             }
-            Value::Str(_) if !quoted => {
+            Value::Str(_) | Value::Char(_) if !quoted => {
                 out.push_str(&v.display());
                 Ok(())
             }
@@ -1384,6 +1384,7 @@ impl Interpreter<'_> {
             ExprKind::Int(n) => Ok(Value::Int(*n)),
             ExprKind::Float(f) => Ok(Value::Float(*f)),
             ExprKind::Bool(b) => Ok(Value::Bool(*b)),
+            ExprKind::Char(c) => Ok(Value::Char(*c)),
             ExprKind::Str(segs) => {
                 let mut out = String::new();
                 for seg in segs {
@@ -1765,7 +1766,10 @@ impl Interpreter<'_> {
                 let l = self.expr(lhs)?;
                 let r = self.expr(rhs)?;
                 if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge)
-                    && !matches!(l, Value::Int(_) | Value::Float(_) | Value::Str(_))
+                    && !matches!(
+                        l,
+                        Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Char(_)
+                    )
                 {
                     return self.compare_by_method(op, l, r, span);
                 }

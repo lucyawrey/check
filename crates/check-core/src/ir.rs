@@ -106,6 +106,7 @@ pub enum ExprKind {
     Int(i64),
     Float(f64),
     Bool(bool),
+    Char(char),
     Str(String),
     Local(LocalId),
     Global(GlobalId),
@@ -243,6 +244,7 @@ impl Expr {
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
+            | ExprKind::Char(_)
             | ExprKind::Str(_)
             | ExprKind::Local(_)
             | ExprKind::Global(_)

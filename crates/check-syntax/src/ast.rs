@@ -282,6 +282,7 @@ pub enum ExprKind {
     Int(i64),
     Float(f64),
     Bool(bool),
+    Char(char),
     Str(Vec<StrSeg>),
     Name(String),
     This,

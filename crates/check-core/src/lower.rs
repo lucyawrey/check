@@ -375,6 +375,7 @@ fn type_name(ty: &Ty) -> &str {
         Ty::Int => "Int",
         Ty::Float => "Float",
         Ty::Bool => "Bool",
+        Ty::Char => "Char",
         Ty::Str => "String",
         Ty::List(_) => "List",
         Ty::Maybe(_) => MAYBE,
@@ -481,7 +482,7 @@ impl<'a> Lowerer<'a> {
 
     fn stored(&mut self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Range => true,
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Char | Ty::Str | Ty::Range => true,
             Ty::Maybe(inner) if **inner == Ty::Void => true,
             Ty::Maybe(inner) | Ty::List(inner) => self.stored(inner, seen),
             Ty::Record(_, fields) => fields.iter().all(|f| self.stored(f, seen)),
@@ -1371,6 +1372,7 @@ impl<'a> Lowerer<'a> {
             Ast::Int(n) => ExprKind::Int(*n),
             Ast::Float(x) => ExprKind::Float(*x),
             Ast::Bool(b) => ExprKind::Bool(*b),
+            Ast::Char(c) => ExprKind::Char(*c),
             Ast::Str(segs) => match &segs[..] {
                 [] => ExprKind::Str(String::new()),
                 [StrSeg::Text(s)] => ExprKind::Str(s.clone()),
@@ -1607,7 +1609,7 @@ impl<'a> Lowerer<'a> {
             Ast::Binary(op, l, r) => {
                 let (l, r) = (self.expr(l)?, self.expr(r)?);
                 let ordered = matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge);
-                if ordered && !matches!(l.ty, Ty::Int | Ty::Float | Ty::Str) {
+                if ordered && !matches!(l.ty, Ty::Int | Ty::Float | Ty::Char | Ty::Str) {
                     return self.compare_op(*op, l, r, e.span);
                 }
                 binary(*op, l, r)

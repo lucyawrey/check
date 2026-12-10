@@ -787,6 +787,7 @@ impl Resolver<'_> {
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
+            | ExprKind::Char(_)
             | ExprKind::This
             | ExprKind::Continue => {}
         }
