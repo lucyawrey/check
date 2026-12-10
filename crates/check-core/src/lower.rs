@@ -3770,7 +3770,7 @@ impl<'a> Lowerer<'a> {
             lowered.push(match (value, early) {
                 (_, Some(early)) => early,
                 (Some(value), None) => self.given_arg(param, value)?,
-                (None, _) if param.is_rest => {
+                (None, _) if param.is_rest && (!rest.is_empty() || param.default.is_none()) => {
                     let ty = tys[lowered.len()].clone();
                     let mut values = Vec::new();
                     for value in std::mem::take(&mut rest) {

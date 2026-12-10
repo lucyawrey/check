@@ -2017,7 +2017,7 @@ impl Interpreter<'_> {
         }
         let mut values = Vec::with_capacity(params.len());
         for (i, p) in params.iter().enumerate() {
-            let v = if p.is_rest {
+            let v = if p.is_rest && (!rest.is_empty() || p.default.is_none()) {
                 Value::List(Rc::new(std::mem::take(&mut rest)))
             } else {
                 match slots[i].take() {

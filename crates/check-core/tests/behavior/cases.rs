@@ -958,6 +958,14 @@ fn a_copy_changes_only_the_named_fields() {
 }
 
 #[test]
+fn a_rest_parameter_uses_its_default_only_when_no_rest_arguments_are_given() {
+    let src = "func names(first: Int, ...xs: List<String> = [\"none\"]) -> String { \"{first} {xs}\" }\n\
+               class Bag(a: Int, ...items: List<Int> = [7])\n\
+               print(names(1))\nprint(names(2, \"a\", \"b\"))\nprint(Bag(1).items)\nprint(Bag(1, 2).items)";
+    assert_eq!(output(src), "1 [\"none\"]\n2 [\"a\", \"b\"]\n[7]\n[2]");
+}
+
+#[test]
 fn a_spread_fills_arguments_by_position_or_name() {
     let src = format!(
         "{POINT}func sum(first: Int, ...more: List<Int>) -> Int {{ first + more.length() }}\n\
