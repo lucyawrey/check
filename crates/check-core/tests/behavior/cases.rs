@@ -4241,7 +4241,10 @@ fn math_methods_follow_the_number_rules() {
     prints("min(3, 7)", "3");
     prints("max('a', 'z')", "z");
     prints("Float.pi", "3.141592653589793");
-    panics_with("let n = -9223372036854775807 - 1\nprint(n.abs())", "integer_overflow");
+    panics_with(
+        "let n = -9223372036854775807 - 1\nprint(n.abs())",
+        "integer_overflow",
+    );
 }
 
 fn seeded(src: &str) -> String {
