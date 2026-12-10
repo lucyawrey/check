@@ -4369,6 +4369,15 @@ impl Checker<'_> {
             }
             return Ty::maybe(lt);
         }
+        if lt == Ty::Str {
+            let it = self.expr(index, None);
+            return match self.subst.shallow(&it) {
+                Ty::Int => Ty::maybe(Ty::Char),
+                Ty::Range => Ty::Str,
+                Ty::Error => Ty::Error,
+                _ => self.error(Code::type_mismatch, index.span),
+            };
+        }
         let key = match &lt {
             Ty::Named(n, a) if n == MAP => a[0].clone(),
             _ => Ty::Int,

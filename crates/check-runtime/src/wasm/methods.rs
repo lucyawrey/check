@@ -1,6 +1,8 @@
 use std::sync::Mutex;
 
-use super::{BOX_SIZE, HEADER, LIST_HEADER, Str, check_alloc, check_list_new, stop, write_out};
+use super::{
+    BOX_SIZE, HEADER, LIST_HEADER, Str, check_alloc, check_list_new, scalar, stop, write_out,
+};
 
 #[link(wasm_import_module = "wasi_snapshot_preview1")]
 unsafe extern "C" {
@@ -33,6 +35,20 @@ fn boxed<T>(value: Option<T>, write: impl FnOnce(*mut u8, T)) -> *mut u8 {
             p
         }
         None => std::ptr::null_mut(),
+    }
+}
+
+fn boxed_char(c: Option<char>) -> *mut u8 {
+    boxed(c, |p, c| unsafe { *(p.add(HEADER) as *mut u32) = c as u32 })
+}
+
+pub(super) fn range_parts(range: *const u8) -> (i64, i64, bool) {
+    unsafe {
+        (
+            *(range.add(HEADER) as *const i64),
+            *(range.add(HEADER + 8) as *const i64),
+            *(range.add(HEADER + 16) as *const u32) != 0,
+        )
     }
 }
 
@@ -102,6 +118,88 @@ pub extern "C" fn check_string_split(s: Str, separator: Str, _: u32) -> *mut u8 
     }
     let parts: Vec<&str> = s.split(separator.text()).collect();
     strings(parts.into_iter())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_string_length(s: Str, _: u32) -> i64 {
+    crate::char_count(s.text())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_string_chars(s: Str, _: u32) -> *mut u8 {
+    let chars: Vec<char> = s.text().chars().collect();
+    let list = check_list_new(4, chars.len() as u32);
+    for (i, c) in chars.into_iter().enumerate() {
+        unsafe { *(list.add(LIST_HEADER + 4 * i) as *mut u32) = c as u32 };
+    }
+    list
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_string_charat(s: Str, i: i64, _: u32) -> *mut u8 {
+    boxed_char(crate::char_at(s.text(), i))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_string_slice(s: Str, range: *const u8, _: u32) -> Str {
+    let (start, end, inclusive) = range_parts(range);
+    Str::new(crate::slice(s.text(), start, end, inclusive))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_string_startswith(s: Str, part: Str, _: u32) -> bool {
+    s.text().starts_with(part.text())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_string_endswith(s: Str, part: Str, _: u32) -> bool {
+    s.text().ends_with(part.text())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_string_indexof(s: Str, part: Str, _: u32) -> *mut u8 {
+    boxed_int(crate::index_of(s.text(), part.text()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_string_lines(s: Str, _: u32) -> *mut u8 {
+    let lines: Vec<&str> = s.text().lines().collect();
+    strings(lines.into_iter())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_char_isdigit(c: u32, _: u32) -> bool {
+    scalar(c).is_ascii_digit()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_char_isletter(c: u32, _: u32) -> bool {
+    scalar(c).is_alphabetic()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_char_iswhitespace(c: u32, _: u32) -> bool {
+    scalar(c).is_whitespace()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_char_upper(c: u32, _: u32) -> u32 {
+    crate::char_upper(scalar(c)) as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_char_lower(c: u32, _: u32) -> u32 {
+    crate::char_lower(scalar(c)) as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_char_code(c: u32, _: u32) -> i64 {
+    c as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_char_tostring(c: u32, _: u32) -> Str {
+    super::check_char_text(c)
 }
 
 #[unsafe(no_mangle)]
@@ -189,6 +287,11 @@ pub extern "C" fn check_float_compare(a: f64, b: f64, _: u32) -> i64 {
         a.partial_cmp(&b)
             .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())),
     )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_char_compare(a: u32, b: u32, _: u32) -> i64 {
+    order(a.cmp(&b))
 }
 
 #[unsafe(no_mangle)]

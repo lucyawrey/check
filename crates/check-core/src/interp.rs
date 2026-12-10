@@ -1543,6 +1543,9 @@ impl Interpreter<'_> {
                 if l.is_dyn() {
                     return Ok(dynamic::get(&l, &i));
                 }
+                if let Value::Str(text) = &l {
+                    return Ok(string_index(text, i));
+                }
                 let is_map = matches!(l, Value::Map(_));
                 let found = match (l, i) {
                     (Value::List(items), Value::Int(i)) => {
@@ -2249,6 +2252,19 @@ fn object_fields(v: &Value) -> (Rc<str>, Vec<Value>) {
     }
 }
 
+fn string_index(text: &str, index: Value) -> Value {
+    match index {
+        Value::Range(start, end, inclusive) => {
+            Value::Str(check_runtime::slice(text, start, end, inclusive).into())
+        }
+        Value::Int(i) => match check_runtime::char_at(text, i) {
+            Some(c) => Value::Some(Rc::new(Value::Char(c))),
+            None => Value::None,
+        },
+        _ => Value::None,
+    }
+}
+
 pub fn panic_code(p: check_runtime::Panic) -> Code {
     match p {
         check_runtime::Panic::IntegerOverflow => Code::integer_overflow,
@@ -2264,6 +2280,8 @@ pub fn panic_code(p: check_runtime::Panic) -> Code {
         check_runtime::Panic::ConstCycle => Code::const_cycle,
         check_runtime::Panic::ForRefElementGone => Code::for_ref_element_gone,
         check_runtime::Panic::RefChangedElsewhere => Code::ref_changed_elsewhere,
+        check_runtime::Panic::EmptyRandomRange => Code::empty_random_range,
+        check_runtime::Panic::NegativeDigits => Code::negative_digits,
     }
 }
 

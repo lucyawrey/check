@@ -7,4 +7,50 @@ implement String {
   external func contains(text: String) -> Bool
   external func replace(old: String, new: String, count: Int? = None) -> String
   external func split(separator: String? = None) -> List<String>
+  external func length() -> Int
+  external func chars() -> List<Char>
+  external func startsWith(text: String) -> Bool
+  external func endsWith(text: String) -> Bool
+  external func indexOf(text: String) -> Int?
+  external func lines() -> List<String>
+
+  func toString() -> String { this }
+
+  func repeat(times: Int) -> String {
+    var out = ""
+    for _ in 0..times {
+      out += this
+    }
+    out
+  }
+
+  func padStart(width: Int, fill: String = " ") -> String {
+    this.padding(width, fill) + this
+  }
+
+  func padEnd(width: Int, fill: String = " ") -> String {
+    this + this.padding(width, fill)
+  }
+
+  private func padding(width: Int, fill: String) -> String {
+    let missing = width - this.length()
+    if missing <= 0 or fill.isEmpty() {
+      return ""
+    }
+    fill.repeat(missing div fill.length() + 1)[0..missing]
+  }
+
+  func reversed() -> String {
+    this.chars().reversed().map(func(c) => c.toString()).join("")
+  }
+}
+
+implement Char {
+  external func isDigit() -> Bool
+  external func isLetter() -> Bool
+  external func isWhitespace() -> Bool
+  external func upper() -> Char
+  external func lower() -> Char
+  external func code() -> Int
+  external func toString() -> String
 }

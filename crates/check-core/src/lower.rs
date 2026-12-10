@@ -1545,6 +1545,14 @@ impl<'a> Lowerer<'a> {
                     let key = self.expr(index)?;
                     return Ok(self.dyn_get(base, key, ty));
                 }
+                if base.ty == Ty::Str {
+                    let index = self.expr(index)?;
+                    let name = match index.ty {
+                        Ty::Range => "string_slice",
+                        _ => "string_charat",
+                    };
+                    return Ok(ExprKind::External(name.to_string(), vec![base, index]));
+                }
                 if list_elem(&base.ty).is_none() && !matches!(&base.ty, Ty::Named(n, _) if n == MAP)
                 {
                     return unsupported(e.span);

@@ -37,6 +37,47 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
         Ok(Value::Bool(text(&a[0]).contains(text(&a[1]))))
     }),
     ("String.split", split),
+    ("String.length", |_, a, _| {
+        Ok(Value::Int(check_runtime::char_count(text(&a[0]))))
+    }),
+    ("String.chars", |_, a, _| {
+        let chars = text(&a[0]).chars().map(Value::Char).collect();
+        Ok(Value::List(Rc::new(chars)))
+    }),
+    ("String.startsWith", |_, a, _| {
+        Ok(Value::Bool(text(&a[0]).starts_with(text(&a[1]))))
+    }),
+    ("String.endsWith", |_, a, _| {
+        Ok(Value::Bool(text(&a[0]).ends_with(text(&a[1]))))
+    }),
+    ("String.indexOf", |_, a, _| {
+        let found = check_runtime::index_of(text(&a[0]), text(&a[1]));
+        Ok(maybe(found.map(Value::Int)))
+    }),
+    ("String.lines", |_, a, _| {
+        let lines = text(&a[0]).lines().map(|l| Value::Str(l.into())).collect();
+        Ok(Value::List(Rc::new(lines)))
+    }),
+    ("Char.isDigit", |_, a, _| {
+        Ok(Value::Bool(char(&a[0]).is_ascii_digit()))
+    }),
+    ("Char.isLetter", |_, a, _| {
+        Ok(Value::Bool(char(&a[0]).is_alphabetic()))
+    }),
+    ("Char.isWhitespace", |_, a, _| {
+        Ok(Value::Bool(char(&a[0]).is_whitespace()))
+    }),
+    ("Char.upper", |_, a, _| {
+        Ok(Value::Char(check_runtime::char_upper(char(&a[0]))))
+    }),
+    ("Char.lower", |_, a, _| {
+        Ok(Value::Char(check_runtime::char_lower(char(&a[0]))))
+    }),
+    ("Char.code", |_, a, _| Ok(Value::Int(char(&a[0]) as i64))),
+    ("Char.toString", |_, a, _| {
+        Ok(Value::Str(char(&a[0]).to_string().into()))
+    }),
+    ("Char.compare", compare),
     ("Int.compare", compare),
     ("Float.compare", compare),
     ("String.compare", compare),
@@ -100,6 +141,13 @@ fn text(v: &Value) -> &str {
     match v {
         Value::Str(s) => s,
         _ => "",
+    }
+}
+
+fn char(v: &Value) -> char {
+    match v {
+        Value::Char(c) => *c,
+        _ => '\0',
     }
 }
 
