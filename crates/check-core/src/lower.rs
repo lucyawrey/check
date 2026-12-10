@@ -1268,7 +1268,7 @@ impl<'a> Lowerer<'a> {
         let ty = self.ty(e.id);
         let ty = self.supported(&ty, e.span)?;
         let kind = self.kind(e, &ty)?;
-        let mut lowered = expr(ty, e.span, kind);
+        let mut lowered = self.spilled(expr(ty, e.span, kind));
         if let Some(&span) = self.info.try_unwraps.get(&e.id) {
             lowered = self.unwrap_or_return(lowered, span)?;
         }
@@ -1319,6 +1319,40 @@ impl<'a> Lowerer<'a> {
             }
         }
         Ok(lowered)
+    }
+
+    fn spilled(&mut self, mut e: Expr) -> Expr {
+        let mut operands: Vec<&mut Expr> = match &mut e.kind {
+            ExprKind::Concat(items)
+            | ExprKind::External(_, items)
+            | ExprKind::Variant(_, items)
+            | ExprKind::Record(items)
+            | ExprKind::List(items) => items.iter_mut().collect(),
+            ExprKind::Binary(_, a, b) => vec![&mut **a, &mut **b],
+            ExprKind::Call(_, args) => (args.iter_mut())
+                .filter_map(|a| match a {
+                    Arg::Value(v) => Some(v),
+                    Arg::Ref(_) => None,
+                })
+                .collect(),
+            _ => return e,
+        };
+        let Some(last) = operands.iter().rposition(|o| o.may_exit()) else {
+            return e;
+        };
+        let mut items = Vec::new();
+        for operand in &mut operands[..=last] {
+            if matches!(operand.ty, Ty::Void | Ty::Never) {
+                continue;
+            }
+            let (ty, span) = (operand.ty.clone(), operand.span);
+            let at = self.local(ty.clone());
+            let value = std::mem::replace(*operand, expr(ty, span, ExprKind::Local(at)));
+            items.push(expr(Ty::Void, span, ExprKind::Let(at, Box::new(value))));
+        }
+        let (ty, span) = (e.ty.clone(), e.span);
+        items.push(e);
+        expr(ty, span, ExprKind::Block(items))
     }
 
     fn values(&mut self, args: &'a [ast::Arg], span: Span) -> Lowered<Vec<Expr>> {
@@ -1902,11 +1936,11 @@ impl<'a> Lowerer<'a> {
         };
         let mut locals = vec![ty.clone()];
         locals.extend(params.iter().cloned());
-        let values =
+        let mut values =
             (1..locals.len()).map(|i| expr(locals[i].clone(), Span::default(), ExprKind::Local(i)));
         let kind = match decl.body {
             _ if decl.name == "check.std.panic" => {
-                let reason = values.rev().next().expect("a reason");
+                let reason = values.next_back().expect("a reason");
                 ExprKind::Panic(Panic::PanicCalled, Box::new(reason))
             }
             None => ExprKind::External(external_name(decl), values.collect()),

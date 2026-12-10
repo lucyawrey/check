@@ -173,3 +173,84 @@ pub enum ExprKind {
         body: Box<Expr>,
     },
 }
+
+impl Expr {
+    pub fn may_exit(&self) -> bool {
+        let place = |p: &Place| {
+            (p.steps.iter())
+                .any(|(step, _)| matches!(step, Step::Index(e) | Step::Key(e) if e.may_exit()))
+        };
+        let args = |args: &[Arg]| {
+            args.iter().any(|a| match a {
+                Arg::Value(e) => e.may_exit(),
+                Arg::Ref(p) => place(p),
+            })
+        };
+        let any = |items: &[Expr]| items.iter().any(Expr::may_exit);
+        match &self.kind {
+            ExprKind::Break | ExprKind::Continue | ExprKind::Return(_) => true,
+            ExprKind::Let(_, e)
+            | ExprKind::SetLocal(_, e)
+            | ExprKind::SetGlobal(_, e)
+            | ExprKind::ToFloat(e)
+            | ExprKind::Text(e)
+            | ExprKind::Unary(_, e)
+            | ExprKind::Print(e)
+            | ExprKind::Some(e)
+            | ExprKind::Panic(_, e)
+            | ExprKind::IsVariant(e, _)
+            | ExprKind::VariantField(e, ..)
+            | ExprKind::IsSome(e)
+            | ExprKind::Unwrap(e)
+            | ExprKind::Bind(_, e)
+            | ExprKind::Slice(e, ..)
+            | ExprKind::IsType(e, _)
+            | ExprKind::Field(e, _)
+            | ExprKind::Length(e) => e.may_exit(),
+            ExprKind::Binary(_, a, b)
+            | ExprKind::Coalesce(a, b)
+            | ExprKind::OrPanic(a, b)
+            | ExprKind::Same(a, b)
+            | ExprKind::Index(a, b)
+            | ExprKind::Contains(a, b)
+            | ExprKind::While(a, b) => a.may_exit() || b.may_exit(),
+            ExprKind::If(a, b, c) => {
+                a.may_exit() || b.may_exit() || c.as_ref().is_some_and(|c| c.may_exit())
+            }
+            ExprKind::ForRange {
+                start,
+                end,
+                inclusive,
+                body,
+                ..
+            } => start.may_exit() || end.may_exit() || inclusive.may_exit() || body.may_exit(),
+            ExprKind::ForList { list, body, .. } => list.may_exit() || body.may_exit(),
+            ExprKind::Stop(e) => e.as_ref().is_some_and(|e| e.may_exit()),
+            ExprKind::Concat(items)
+            | ExprKind::External(_, items)
+            | ExprKind::Block(items)
+            | ExprKind::Seq(items)
+            | ExprKind::Variant(_, items)
+            | ExprKind::Record(items)
+            | ExprKind::List(items)
+            | ExprKind::Lambda {
+                captures: items, ..
+            } => any(items),
+            ExprKind::CallValue(f, items) => f.may_exit() || any(items),
+            ExprKind::Call(_, a) => args(a),
+            ExprKind::Write(p, e) => place(p) || e.may_exit(),
+            ExprKind::ListOp(_, p, items) => place(p) || any(items),
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Local(_)
+            | ExprKind::Global(_)
+            | ExprKind::None
+            | ExprKind::Declare(_)
+            | ExprKind::Unreachable
+            | ExprKind::Capture(_)
+            | ExprKind::Empty => false,
+        }
+    }
+}

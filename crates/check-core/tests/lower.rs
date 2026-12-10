@@ -29,9 +29,8 @@ fn lowers_only_the_functions_the_program_reaches() {
 
 #[test]
 fn points_at_the_first_unsupported_expression() {
-    assert_eq!(unsupported_text("let v = print(\"hi\")"), "print(\"hi\")");
     assert_eq!(
-        unsupported_text("func f() -> Int {\n  let x = return 1\n  2\n}\nprint(f())"),
-        "return 1"
+        unsupported_text("func nothing() {}\nlet v = nothing()\nprint(v)"),
+        "v"
     );
 }
