@@ -362,6 +362,14 @@ enum Given<'a> {
     Value(Expr),
 }
 
+fn external_name(decl: &FuncDecl) -> String {
+    (decl.name.strip_prefix("check.std."))
+        .or_else(|| decl.name.strip_prefix("check.cli."))
+        .unwrap_or(&decl.name)
+        .replace('.', "_")
+        .to_lowercase()
+}
+
 fn type_name(ty: &Ty) -> &str {
     match ty {
         Ty::Int => "Int",
@@ -1055,7 +1063,7 @@ impl<'a> Lowerer<'a> {
             } => {
                 let value = self.expr(value)?;
                 if matches!(value.ty, Ty::Void | Ty::Never) {
-                    return unsupported(value.span);
+                    return Ok(value);
                 }
                 let kind = match self.declare(name, value.ty.clone()) {
                     Root::Local(i) => ExprKind::Let(i, Box::new(value)),
@@ -1611,7 +1619,12 @@ impl<'a> Lowerer<'a> {
                 })?
             }
             Ast::For(pattern, iter, body, true) => match &pattern.kind {
-                PatternKind::Name(name) if *ty == Ty::Void => self.for_ref(name, iter, body)?,
+                PatternKind::Name(name) => {
+                    let wraps = self.info.wrapping.contains(&e.id);
+                    self.valued(ty, wraps, e.span, |this, out| {
+                        this.for_ref(name, iter, body, out)
+                    })?
+                }
                 _ => return unsupported(e.span),
             },
             Ast::Break(None) => self.written_back(self.loop_refs, ExprKind::Break, e.span),
@@ -1655,6 +1668,7 @@ impl<'a> Lowerer<'a> {
         name: &'a str,
         iter: &'a ast::Expr,
         body: &'a ast::Expr,
+        out: Option<(LocalId, bool)>,
     ) -> Lowered<ExprKind> {
         let span = iter.span;
         let (mut items, place) = self.hoisted_place(iter)?;
@@ -1688,7 +1702,7 @@ impl<'a> Lowerer<'a> {
         ];
         let write = expr(Ty::Void, span, ExprKind::Block(write));
         self.scopes.push(HashMap::from([(name, Root::Local(var))]));
-        let body = self.looped(None, |this| {
+        let body = self.looped(out, |this| {
             this.live_refs.push(write.clone());
             let body = this.expr(body);
             this.live_refs.pop();
@@ -1883,19 +1897,25 @@ impl<'a> Lowerer<'a> {
 
     fn named_value(&mut self, e: &'a ast::Expr, name: &str, ty: &Ty) -> Lowered<ExprKind> {
         let decl = self.decls[name];
-        if decl.body.is_none() {
-            return unsupported(e.span);
-        }
         let Ty::Func(params, ret) = ty else {
             unreachable!("a function value has a function type");
         };
-        let (id, _) = self.func_id(decl, e.id, None, e.span)?;
         let mut locals = vec![ty.clone()];
         locals.extend(params.iter().cloned());
-        let args = (1..locals.len())
-            .map(|i| Arg::Value(expr(locals[i].clone(), e.span, ExprKind::Local(i))))
-            .collect();
-        let body = expr((**ret).clone(), e.span, ExprKind::Call(id, args));
+        let values =
+            (1..locals.len()).map(|i| expr(locals[i].clone(), Span::default(), ExprKind::Local(i)));
+        let kind = match decl.body {
+            _ if decl.name == "check.std.panic" => {
+                let reason = values.rev().next().expect("a reason");
+                ExprKind::Panic(Panic::PanicCalled, Box::new(reason))
+            }
+            None => ExprKind::External(external_name(decl), values.collect()),
+            Some(_) => {
+                let (id, _) = self.func_id(decl, e.id, None, e.span)?;
+                ExprKind::Call(id, values.map(Arg::Value).collect())
+            }
+        };
+        let body = expr((**ret).clone(), Span::default(), kind);
         let wrapper = self.new_func(Func {
             name: format!("{name} value"),
             params: locals.len(),
@@ -3208,11 +3228,7 @@ impl<'a> Lowerer<'a> {
                 Arg::Ref(_) => return unsupported(span),
             }
         }
-        let name = (decl.name.strip_prefix("check.std."))
-            .or_else(|| decl.name.strip_prefix("check.cli."))
-            .unwrap_or(&decl.name)
-            .replace('.', "_")
-            .to_lowercase();
+        let name = external_name(decl);
         if name.ends_with("_compare") {
             return Ok(self.ordering(e, prelude, name, values));
         }
@@ -3442,12 +3458,36 @@ impl<'a> Lowerer<'a> {
             PatternKind::List(items) => self.list_pattern(items, subject, conds)?,
             PatternKind::Or(alternatives) => {
                 let mut any = Vec::new();
+                let before = self.scopes.last().cloned().unwrap_or_default();
+                let mut first: Option<Vec<(&'a str, LocalId)>> = None;
                 for alt in alternatives {
                     let mut alt_conds = Vec::new();
-                    let bound = self.scopes.last().map_or(0, HashMap::len);
                     self.pattern(alt, subject.clone(), &mut alt_conds)?;
-                    if self.scopes.last().map_or(0, HashMap::len) != bound {
-                        return unsupported(span);
+                    let scope = self.scopes.last_mut().expect("a scope");
+                    let mut bound: Vec<(&'a str, LocalId)> = (scope.iter())
+                        .filter(|(name, root)| before.get(*name) != Some(root))
+                        .filter_map(|(name, root)| match root {
+                            Root::Local(l) => Some((*name, *l)),
+                            Root::Global(_) => None,
+                        })
+                        .collect();
+                    bound.sort();
+                    match &first {
+                        None => first = Some(bound),
+                        Some(first) => {
+                            for ((name, to), (_, from)) in first.iter().zip(&bound) {
+                                let ty = self.locals[*from].clone();
+                                let read = expr(ty, span, ExprKind::Local(*from));
+                                let bind =
+                                    expr(Ty::Void, span, ExprKind::Bind(*to, Box::new(read)));
+                                alt_conds.push(test(ExprKind::Seq(vec![
+                                    bind,
+                                    test(ExprKind::Bool(true)),
+                                ])));
+                                (self.scopes.last_mut().expect("a scope"))
+                                    .insert(name, Root::Local(*to));
+                            }
+                        }
                     }
                     any.push(all(alt_conds, span));
                 }

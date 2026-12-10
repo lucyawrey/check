@@ -93,12 +93,11 @@ pub fn execute(
             }
             Some(HostPanic(code, at, reason, calls)) => {
                 let p = check_runtime::Panic::ALL[*code as usize];
-                Ended::Panicked(
-                    panic_code(p),
-                    Some(*at as usize),
-                    reason.clone(),
-                    calls.clone(),
-                )
+                let (at, calls) = match (*at, calls.split_first()) {
+                    (0, Some((call, rest))) => (*call, rest.to_vec()),
+                    (at, _) => (at as usize, calls.clone()),
+                };
+                Ended::Panicked(panic_code(p), Some(at), reason.clone(), calls)
             }
             None if e.downcast_ref::<Trap>() == Some(&Trap::StackOverflow) => {
                 Ended::Panicked(Code::stack_overflow, None, None, Vec::new())
