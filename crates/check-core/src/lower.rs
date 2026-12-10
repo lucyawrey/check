@@ -62,7 +62,9 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
     let mut class_decls = HashMap::new();
     let mut interfaces = HashSet::new();
     let (mut consts, mut data) = (Vec::new(), Vec::new());
-    for stmt in library.iter().chain(program) {
+    let mut library_consts = HashSet::new();
+    for (i, stmt) in library.iter().chain(program).enumerate() {
+        let in_library = i < library.len();
         let (owner, members) = match stmt {
             Stmt::Func(decl) => {
                 decls.insert(decl.name.as_str(), decl);
@@ -86,7 +88,11 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
             _ => continue,
         };
         for c in &members.consts {
-            consts.push((format!("{owner}.{}", c.name), &c.value));
+            let key = format!("{owner}.{}", c.name);
+            if in_library {
+                library_consts.insert(key.clone());
+            }
+            consts.push((key, &c.value));
         }
         for decl in members.methods.iter().chain(&members.statics) {
             decls.insert(decl.name.as_str(), decl);
@@ -126,7 +132,10 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         loop_out: None,
     };
     consts.sort_by(|a, b| a.0.cmp(&b.0));
-    let order: Vec<String> = consts.iter().chain(&data).map(|(k, _)| k.clone()).collect();
+    let order: Vec<String> = (consts.iter().chain(&data))
+        .map(|(k, _)| k.clone())
+        .filter(|k| !library_consts.contains(k))
+        .collect();
     lowerer.consts = consts.into_iter().chain(data).collect();
     let mut body = Vec::new();
     for key in &order {
