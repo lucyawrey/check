@@ -1490,7 +1490,7 @@ impl<'p> Gen<'p> {
                 self.expr(r)?;
                 self.binary(*op, &l.ty, e.span)?;
             }
-            ExprKind::Call(id, args) => self.call(*id, args)?,
+            ExprKind::Call(id, args) => self.call(*id, args, e.span)?,
             ExprKind::External(name, args) => {
                 let Some(func) = self.m.runtime_func(&format!("check_{name}")) else {
                     return unsupported(e.span);
@@ -2031,7 +2031,7 @@ impl<'p> Gen<'p> {
         Ok(())
     }
 
-    fn call(&mut self, id: usize, args: &[Arg]) -> Compiled<()> {
+    fn call(&mut self, id: usize, args: &[Arg], span: Span) -> Compiled<()> {
         let mut evaluated = Vec::new();
         for arg in args {
             evaluated.push(match arg {
@@ -2052,27 +2052,43 @@ impl<'p> Gen<'p> {
                 Arg::Ref(place) => {
                     let target = self.walk(place, &temps);
                     self.load_slot(target, place.ty());
-                    if let Root::Global(_) = place.root {
+                    let global = matches!(place.root, Root::Global(_));
+                    if global {
                         // The callee can read the global, so it stays in place and the callee gets a shared copy.
                         self.retain(place.ty());
                     } else if is_ptr(place.ty()) {
                         self.f().i32_const(0);
                         self.store_raw_from_stack(target, place.ty());
                     }
+                    let before = (global || (!is_ptr(place.ty()) && self.through_shared(place)))
+                        .then(|| {
+                            self.retain(place.ty());
+                            let t = self.temp(slot(place.ty()));
+                            self.f().local_tee(t);
+                            t
+                        });
                     self.free_slot(target);
-                    written.push((place, temps));
+                    written.push((place, temps, before));
                 }
             }
         }
         let func = self.base + id as u32;
         self.f().call(func);
         let mut saved = Vec::new();
-        for (place, _) in written.iter().rev() {
+        for (place, ..) in written.iter().rev() {
             saved.push(self.set_temp(place.ty()));
         }
         saved.reverse();
-        for ((place, indices), t) in written.into_iter().zip(saved) {
+        for ((place, indices, before), t) in written.into_iter().zip(saved) {
             let target = self.walk(place, &indices);
+            if let Some(before) = before {
+                self.untouched(target, before, place.ty());
+                self.f().i32_eqz().if_(BlockType::Empty);
+                self.panic(Panic::RefChangedElsewhere, span);
+                self.f().end();
+                self.release_local(before, place.ty());
+                self.free.push(before);
+            }
             self.f().local_get(t);
             self.store_slot(target, place.ty());
             self.free_slot(target);
@@ -2080,6 +2096,31 @@ impl<'p> Gen<'p> {
             self.free.extend(indices);
         }
         Ok(())
+    }
+
+    fn through_shared(&self, place: &Place) -> bool {
+        let containers =
+            std::iter::once(&place.root_ty).chain(place.steps.iter().map(|(_, ty)| ty));
+        containers
+            .take(place.steps.len())
+            .any(|ty| self.is_shared(ty))
+    }
+
+    fn untouched(&mut self, target: Slot, before: u32, ty: &Ty) {
+        self.load_slot(target, ty);
+        match ty {
+            Ty::Float => {
+                self.f()
+                    .i64_reinterpret_f64()
+                    .local_get(before)
+                    .i64_reinterpret_f64()
+                    .i64_eq();
+            }
+            _ => {
+                self.f().local_get(before);
+                self.eq_value(ty);
+            }
+        }
     }
 
     fn indices(&mut self, place: &Place) -> Compiled<Vec<u32>> {

@@ -740,3 +740,21 @@ fn spreads_rest_parameters_and_copies_behave_the_same() {
          let p = (x = 1, y = 2)\nprint((...p, y = 5))",
     );
 }
+
+#[test]
+fn ref_bindings_and_for_ref_behave_the_same() {
+    same(
+        "class Pos(var x: Int, var y: Int)\nclass Row(var cells: Int[])\nvar rows = [Row([0, 0]), Row([1])]\n\
+         func fill(i: Int) -> Int {\n  var total = 0\n  for ref row in rows {\n    ref cell = row.cells[0]\n    cell += i\n\
+         \x20   if cell > 3 { return cell }\n    total += cell\n    if total > 100 { break }\n  }\n  total\n}\n\
+         print(fill(1))\nprint(fill(5))\nprint(rows)\nvar ps = [Pos(0, 0)]\nfor ref p in ps {\n  p.x = 2\n  continue\n}\nprint(ps)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_refs() {
+    stays_bounded(
+        "class Row(var cells: List<String>)\nvar rows = [Row([\"a\"]), Row([\"b\"])]\nfor i in 0..3000 {\n\
+         \x20 for ref row in rows {\n    ref cell = row.cells[0]\n    cell = \"c{i}\"\n    if i mod 2 == 0 { break }\n  }\n}\nprint(rows)",
+    );
+}

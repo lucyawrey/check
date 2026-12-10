@@ -17,10 +17,12 @@ pub enum Panic {
     OrPanicOnErr,
     MissingKey,
     ConstCycle,
+    ForRefElementGone,
+    RefChangedElsewhere,
 }
 
 impl Panic {
-    pub const ALL: [Panic; 11] = [
+    pub const ALL: [Panic; 13] = [
         Panic::IntegerOverflow,
         Panic::DivisionByZero,
         Panic::NegativeExponent,
@@ -32,6 +34,8 @@ impl Panic {
         Panic::OrPanicOnErr,
         Panic::MissingKey,
         Panic::ConstCycle,
+        Panic::ForRefElementGone,
+        Panic::RefChangedElsewhere,
     ];
 }
 
