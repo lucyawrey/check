@@ -72,3 +72,10 @@ cargo test
 cargo clippy --all-targets
 cargo fmt --check
 ```
+
+## Prepare Check Env
+
+```
+cargo install --path crates/check-cli
+scripts/install-editor.sh
+```

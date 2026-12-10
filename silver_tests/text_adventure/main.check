@@ -12,15 +12,15 @@ func main() {
         }
         print(replaced)
       }
-      Pause => try input("> ")
-      Input(key) => state[key] = try input("{key}: ")
+      Wait => try input("> ")
+      Input(key) => state[key] = try input("> {key}: ")
     }
   }
 }
 
 enum StoryLine {
   Text(text: String)
-  Pause
+  Wait
   Input(key: String)
 }
 
