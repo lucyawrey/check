@@ -143,7 +143,10 @@ fn val(ty: &Ty) -> Option<ValType> {
 }
 
 fn slot(ty: &Ty) -> ValType {
-    val(ty).expect("a variable holds a value")
+    match ty {
+        Ty::Never => ValType::I32,
+        _ => val(ty).expect("a variable holds a value"),
+    }
 }
 
 fn block_type(ty: &Ty) -> BlockType {
@@ -2145,7 +2148,6 @@ impl<'p> Gen<'p> {
                     let reachable =
                         matches!(place.root, Root::Global(_)) || self.through_shared(place);
                     if reachable {
-                        // The callee can reach a global or a shared object another way, so the value stays in place and the callee gets a shared copy.
                         self.retain(place.ty());
                     } else if is_ptr(place.ty()) {
                         self.f().i32_const(0);

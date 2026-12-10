@@ -4136,3 +4136,34 @@ print(d as Note)"#;
         "Some(Note(title = \"a\", tags = [\"x\", \"y\"]))"
     );
 }
+
+#[test]
+fn and_and_or_skip_a_right_side_that_could_leave_the_function() {
+    assert_eq!(
+        output(
+            "func g() -> Bool? {\n  print(\"g called\")\n  None\n}\nfunc f(x: Bool) -> Bool? {\n  Some(x and (try g()))\n}\nfunc h(x: Bool) -> Bool? {\n  Some(x or (try g()))\n}\nprint(f(false))\nprint(h(true))\nfor i in 0..3 {\n  if i == 0 or (if i == 0 { break } else { true }) {\n    print(\"loop {i}\")\n  }\n}\n"
+        ),
+        "Some(false)\nSome(true)\nloop 0\nloop 1\nloop 2"
+    );
+}
+
+#[test]
+fn a_call_with_try_in_an_argument_still_runs_ref_indexes_and_values_in_order() {
+    assert_eq!(
+        output(
+            "func idx() -> Int {\n  print(\"idx\")\n  0\n}\nfunc val(s: String) -> String {\n  print(\"val\")\n  s\n}\nfunc maybe(s: String) -> Int? { Int.parse(s) }\nfunc bump(ref n: Int, s: String, k: Int) {\n  n += k\n}\nfunc go(s: String) -> Int? {\n  var xs = [1, 2]\n  bump(xs[idx()], val(s), try maybe(s))\n  print(xs)\n  Some(1)\n}\nprint(go(\"5\"))\n"
+        ),
+        "idx\nval\n[6, 2]\nSome(1)"
+    );
+}
+
+#[test]
+fn a_name_bound_to_a_value_that_never_arrives_can_still_be_used() {
+    assert_eq!(
+        output(
+            "func pick(n: Int) -> Int {\n  let x = if n > 0 { return 1 } else { return 2 }\n  print(x)\n  x\n}\nprint(pick(1))"
+        ),
+        "1"
+    );
+    panics_with("let y = panic(\"boom\")\nlet z = y", "panic_called");
+}

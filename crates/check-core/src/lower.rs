@@ -591,6 +591,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn text(&mut self, e: Expr) -> Lowered<Expr> {
+        if e.ty == Ty::Never {
+            return Ok(e);
+        }
         self.printable(&e.ty, e.span, &mut HashSet::new())?;
         if e.ty == Ty::Str && !self.to_string.contains_key(&Show(&e.ty).to_string()) {
             return Ok(e);
@@ -909,6 +912,7 @@ impl<'a> Lowerer<'a> {
 
     fn read(&self, root: Root, span: Span) -> Expr {
         let kind = match root {
+            _ if self.root_ty(root) == Ty::Never => ExprKind::Unreachable,
             Root::Local(i) => ExprKind::Local(i),
             Root::Global(i) => ExprKind::Global(i),
         };
@@ -1062,6 +1066,9 @@ impl<'a> Lowerer<'a> {
                 ..
             } => {
                 let value = self.expr(value)?;
+                if value.ty == Ty::Never {
+                    self.declare(name, Ty::Never);
+                }
                 if matches!(value.ty, Ty::Void | Ty::Never) {
                     return Ok(value);
                 }
@@ -1327,12 +1334,22 @@ impl<'a> Lowerer<'a> {
             | ExprKind::External(_, items)
             | ExprKind::Variant(_, items)
             | ExprKind::Record(items)
-            | ExprKind::List(items) => items.iter_mut().collect(),
-            ExprKind::Binary(_, a, b) => vec![&mut **a, &mut **b],
+            | ExprKind::List(items)
+            | ExprKind::ListOp(_, _, items) => items.iter_mut().collect(),
+            ExprKind::Binary(BinOp::And | BinOp::Or, ..) => return e,
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => vec![&mut **a, &mut **b],
+            ExprKind::CallValue(f, items) => {
+                std::iter::once(&mut **f).chain(items.iter_mut()).collect()
+            }
             ExprKind::Call(_, args) => (args.iter_mut())
-                .filter_map(|a| match a {
-                    Arg::Value(v) => Some(v),
-                    Arg::Ref(_) => None,
+                .flat_map(|a| match a {
+                    Arg::Value(v) => vec![v],
+                    Arg::Ref(place) => (place.steps.iter_mut())
+                        .filter_map(|(step, _)| match step {
+                            Step::Index(i) | Step::Key(i) => Some(i),
+                            Step::Field(_) => None,
+                        })
+                        .collect(),
                 })
                 .collect(),
             _ => return e,
@@ -2436,7 +2453,7 @@ impl<'a> Lowerer<'a> {
                 let none = expr(ty.clone(), span, ExprKind::None);
                 let kind = ExprKind::If(
                     Box::new(present),
-                    Box::new(ok(some(value))),
+                    Box::new(self.spilled(ok(some(value)))),
                     Some(Box::new(ok(none))),
                 );
                 expr(ret.clone(), span, kind)
@@ -2509,12 +2526,12 @@ impl<'a> Lowerer<'a> {
             Ty::List(elem) => {
                 let items = field(4, items_ty);
                 let list = self.decode_items(items, elem, path, ret, ListOp::Push, ty)?;
-                (Some(4), ok(list))
+                (Some(4), self.spilled(ok(list)))
             }
             Ty::Named(n, args) if n == SET => {
                 let items = field(4, items_ty);
                 let set = self.decode_items(items, &args[0], path, ret, ListOp::Add, ty)?;
-                (Some(4), ok(set))
+                (Some(4), self.spilled(ok(set)))
             }
             Ty::Record(names, fields) if names.is_empty() => {
                 let (bind, items) = self.subject(field(4, items_ty));
@@ -2529,7 +2546,8 @@ impl<'a> Lowerer<'a> {
                 let length = expr(Ty::Int, span, ExprKind::Length(Box::new(items)));
                 let n = expr(Ty::Int, span, ExprKind::Int(fields.len() as i64));
                 let fits = expr(Ty::Bool, span, binary(BinOp::Eq, length, n));
-                let record = ok(expr(ty.clone(), span, ExprKind::Record(values)));
+                let record = self.spilled(expr(ty.clone(), span, ExprKind::Record(values)));
+                let record = self.spilled(ok(record));
                 let checked = fallback(fits, record);
                 (
                     Some(4),
@@ -2544,10 +2562,8 @@ impl<'a> Lowerer<'a> {
                     let given = expr(given_ty.clone(), span, given);
                     values.push(self.decode_child(f, given, at, ret)?);
                 }
-                (
-                    Some(5),
-                    ok(expr(ty.clone(), span, ExprKind::Record(values))),
-                )
+                let record = self.spilled(expr(ty.clone(), span, ExprKind::Record(values)));
+                (Some(5), self.spilled(ok(record)))
             }
             Ty::Named(n, args) if n == MAP && args[0] == Ty::Str => {
                 let list = entries(field(5, object_ty)).expect("a map");
@@ -2560,14 +2576,14 @@ impl<'a> Lowerer<'a> {
                 let value = self.decode_child(&args[1], given, at, ret)?;
                 let (at, place, items) = self.collection(ty, span);
                 let put = ExprKind::ListOp(ListOp::Put, place, vec![key, value]);
-                let body = Box::new(expr(Ty::Void, span, put));
+                let body = Box::new(self.spilled(expr(Ty::Void, span, put)));
                 let each = ExprKind::ForList {
                     var,
                     list: Box::new(list),
                     body,
                 };
                 let map = self.collection_done(at, items, vec![expr(Ty::Void, span, each)], span);
-                (Some(5), ok(map))
+                (Some(5), self.spilled(ok(map)))
             }
             Ty::Named(n, _) if self.enums.contains_key(n) => {
                 (None, self.decode_variant(ty, d, path, ret, err)?)
@@ -2617,8 +2633,9 @@ impl<'a> Lowerer<'a> {
                         false => value,
                     });
                 }
-                let record = expr(ty.clone(), span, ExprKind::Record(values));
-                (Some(5), ok(self.initialized(record, decl, span)?))
+                let record = self.spilled(expr(ty.clone(), span, ExprKind::Record(values)));
+                let record = ok(self.initialized(record, decl, span)?);
+                (Some(5), self.spilled(record))
             }
             _ => (Some(usize::MAX), err.clone()),
         })
@@ -2761,8 +2778,8 @@ impl<'a> Lowerer<'a> {
                 let at = self.child_path(path, str_expr(&key, span));
                 values.push(self.decode_child(&f, given, at, ret)?);
             }
-            let variant = expr(ty.clone(), span, ExprKind::Variant(tag, values));
-            let done = expr(ret.clone(), span, ExprKind::Variant(0, vec![variant]));
+            let variant = self.spilled(expr(ty.clone(), span, ExprKind::Variant(tag, values)));
+            let done = self.spilled(expr(ret.clone(), span, ExprKind::Variant(0, vec![variant])));
             then.push(expr(
                 Ty::Never,
                 span,
