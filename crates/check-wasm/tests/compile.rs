@@ -824,3 +824,17 @@ fn memory_stays_bounded_when_try_or_break_leaves_an_expression() {
         "func parse(s: String) -> Int? { Int.parse(s) }\nfunc f(s: String) -> String? {\n  let a = \"pre{s}\" + \"{try parse(s)}\"\n  Some(a)\n}\nfunc g(xs: String[]) -> Int? {\n  var total = 0\n  for x in xs {\n    let label = \"l{x}\"\n    total += try parse(x)\n  }\n  Some(total)\n}\nfunc h(s: String) -> String? {\n  let parts = [\"a{s}\", \"{try parse(s)}\"]\n  Some(parts[0])\n}\nclass P(name: String, n: Int)\nfunc k(s: String) -> P? {\n  Some(P(\"n{s}\", try parse(s)))\n}\nfunc w(s: String) -> String {\n  var out = \"\"\n  while true {\n    let tmp = \"t{s}\"\n    out = out + tmp + (if s == \"x\" { break } else { \"y\" })\n  }\n  out\n}\nfor i in 0..100000 {\n  let a = f(\"zz\")\n  let b = g([\"1\", \"q\", \"3\"])\n  let c = h(\"nope\")\n  let d = k(\"bad\")\n  let e = w(\"x\")\n}\nprint(\"ok\")\n",
     );
 }
+
+#[test]
+fn memory_stays_bounded_when_try_leaves_a_function_value_call_or_an_index() {
+    stays_bounded(
+        "func parse(s: String) -> Int? { Int.parse(s) }\nfunc two(a: String, b: Int) -> String { a }\nfunc f(s: String) -> String? {\n  let g = two\n  let a = g(\"pre{s}\", try parse(s))\n  Some(a)\n}\nfunc h(s: String) -> String? {\n  let a = [\"pre{s}\", \"x\"][try parse(s)]\n  a\n}\nfor i in 0..100000 {\n  let a = f(\"zz\")\n  let b = h(\"zz\")\n}\nprint(\"ok\")\n",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_when_decoding_fails_partway() {
+    stays_bounded(
+        "enum Shape {\n  Square\n  Circle(radius: Float)\n}\nclass Item(name: String, size: Int, shape: Shape = Shape.Square)\nfor i in 0..40000 {\n  let d = Json.parse(\"\\{\\\"a\\\": 1, \\\"b\\\": \\\"x\\\", \\\"c\\\": [1, \\\"y\\\"]}\").orPanic()\n  let a = d as? Map<String, Int>\n  let b = d as? (a: Int, b: Int)\n  let c = d.c as? Int[]\n  let e = d.c as? (Int, Int)\n  let f = d.c as? Set<Int>\n  let g = Json.parse(\"\\{\\\"name\\\": \\\"n\\\", \\\"size\\\": \\\"big\\\"}\").orPanic() as? Item\n  let h = Json.parse(\"\\{\\\"type\\\": \\\"Circle\\\", \\\"radius\\\": \\\"r\\\"}\").orPanic() as? Shape\n}\nprint(\"ok\")\n",
+    );
+}

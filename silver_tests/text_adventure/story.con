@@ -1,16 +1,14 @@
 Story([
   Text("Welcome to Awakening Quest! Check's premier for-testing-purposes only text adventure.")
   Text("I hope you have fun!")
-  Pause
+  Wait
   Text("You awaken on soft grass, the sound of rushing water filling your ears.")
-  Pause
-  Text("Your eyes are too heavy to open, but you hear footsteps approach. Someone, probably a young woman based on the voice, speaks:")
-  Text("Ah, so you're awake? Good.")
-  Pause()
+  Wait
+  Text("Your eyes are too heavy to open, but you hear footsteps approach. Someone, probably a young woman based on the voice, speaks: \"Ah, so you're awake? Good.\"")
+  Wait()
   Text("Can you tell me your name?")
-  Pause()
   Input("Name")
   Text("{Name}? A strange name, but it will do.")
-  Pause()
+  Wait()
   Text("\nThat's all for now!")
 ])

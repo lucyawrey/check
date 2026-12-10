@@ -11,7 +11,6 @@ pub struct Coercion {
     pub to_dyn: bool,
     pub to_float: bool,
     pub maybe_to_float: bool,
-    /// The interface type a value without a type id of its own becomes, for the WASM backend.
     pub to_interface: Option<Ty>,
     pub wraps: usize,
     /// Wraps the value in `Ok` after any `Some`s, for a function that infers a `Result`.

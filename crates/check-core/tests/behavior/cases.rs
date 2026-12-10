@@ -4163,6 +4163,26 @@ fn chars_compare_by_code_point_and_work_as_keys_and_patterns() {
 }
 
 #[test]
+fn and_and_or_skip_a_right_side_that_could_leave_the_function() {
+    assert_eq!(
+        output(
+            "func g() -> Bool? {\n  print(\"g called\")\n  None\n}\nfunc f(x: Bool) -> Bool? {\n  Some(x and (try g()))\n}\nfunc h(x: Bool) -> Bool? {\n  Some(x or (try g()))\n}\nprint(f(false))\nprint(h(true))\nfor i in 0..3 {\n  if i == 0 or (if i == 0 { break } else { true }) {\n    print(\"loop {i}\")\n  }\n}\n"
+        ),
+        "Some(false)\nSome(true)\nloop 0\nloop 1\nloop 2"
+    );
+}
+
+#[test]
+fn a_call_with_try_in_an_argument_still_runs_ref_indexes_and_values_in_order() {
+    assert_eq!(
+        output(
+            "func idx() -> Int {\n  print(\"idx\")\n  0\n}\nfunc val(s: String) -> String {\n  print(\"val\")\n  s\n}\nfunc maybe(s: String) -> Int? { Int.parse(s) }\nfunc bump(ref n: Int, s: String, k: Int) {\n  n += k\n}\nfunc go(s: String) -> Int? {\n  var xs = [1, 2]\n  bump(xs[idx()], val(s), try maybe(s))\n  print(xs)\n  Some(1)\n}\nprint(go(\"5\"))\n"
+        ),
+        "idx\nval\n[6, 2]\nSome(1)"
+    );
+}
+
+#[test]
 fn a_char_literal_holds_exactly_one_scalar_value() {
     assert_eq!(first_error("let c = 'ab'"), "not_one_char");
     assert_eq!(first_error("let c = ''"), "not_one_char");
@@ -4191,7 +4211,10 @@ fn slicing_a_string_clamps_to_its_length() {
     prints("\"abc\"[5..9]", "");
     prints("\"aé😀b\"[1..3]", "é😀");
     prints("\"abc\"[1..4294967296]", "bc");
-    assert_eq!(output("let start = 5000000000\nprint(\"abc\"[start..2] == \"\")"), "true");
+    assert_eq!(
+        output("let start = 5000000000\nprint(\"abc\"[start..2] == \"\")"),
+        "true"
+    );
 }
 
 #[test]
@@ -4274,4 +4297,15 @@ fn random_gives_the_same_numbers_for_the_same_seed() {
     let src = "var rolls: List<Int> = []\nfor _ in 0..8 {\n  rolls.push(random(1..=6))\n}\nprint(rolls)\nprint(randomFloat())";
     assert_eq!(seeded(src), "[2, 2, 1, 1, 5, 1, 2, 3]\n0.3399310389170206");
     panics_with("print(random(3..3))", "empty_random_range");
+}
+
+#[test]
+fn a_name_bound_to_a_value_that_never_arrives_can_still_be_used() {
+    assert_eq!(
+        output(
+            "func pick(n: Int) -> Int {\n  let x = if n > 0 { return 1 } else { return 2 }\n  print(x)\n  x\n}\nprint(pick(1))"
+        ),
+        "1"
+    );
+    panics_with("let y = panic(\"boom\")\nlet z = y", "panic_called");
 }
