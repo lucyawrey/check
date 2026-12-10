@@ -18,7 +18,7 @@ unsafe extern "C" {
 #[link(wasm_import_module = "check")]
 unsafe extern "C" {
     #[link_name = "panic"]
-    fn host_panic(code: u32, at: u32, reason: Str);
+    fn host_panic(code: u32, at: u32, reason: Str, calls: *const u32, count: u32);
 }
 
 #[repr(transparent)]
@@ -300,13 +300,14 @@ fn stop(p: Panic, at: u32) -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn check_panic(code: u32, at: u32, reason: Str) -> ! {
-    unsafe { host_panic(code, at, reason) };
+    let calls = CALLS.lock().expect("one thread");
+    unsafe { host_panic(code, at, reason, calls.as_ptr(), calls.len() as u32) };
     core::arch::wasm32::unreachable()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn check_stop(at: u32, reason: Str) -> ! {
-    unsafe { host_panic(crate::STOP, at, reason) };
+    unsafe { host_panic(crate::STOP, at, reason, std::ptr::null(), 0) };
     core::arch::wasm32::unreachable()
 }
 
@@ -341,6 +342,17 @@ int_ops! {
 }
 
 static PRINTING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static CALLS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_call_enter(at: u32) {
+    CALLS.lock().expect("one thread").push(at);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_call_leave() {
+    CALLS.lock().expect("one thread").pop();
+}
 static COMPARING: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 #[unsafe(no_mangle)]

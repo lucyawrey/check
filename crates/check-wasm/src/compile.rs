@@ -216,6 +216,16 @@ impl<'p> Gen<'p> {
         self.f().call(func);
     }
 
+    fn traced(&mut self, span: Span, call: impl FnOnce(&mut Self)) {
+        if span == Span::default() {
+            return call(self);
+        }
+        self.at(span);
+        self.call_rt("check_call_enter");
+        call(self);
+        self.call_rt("check_call_leave");
+    }
+
     fn at(&mut self, span: Span) {
         self.f().i32_const(span.start as i32);
     }
@@ -1839,10 +1849,8 @@ impl<'p> Gen<'p> {
                 let results: Vec<ValType> = val(&e.ty).into_iter().collect();
                 let ty = self.m.func_type(&params, &results);
                 let table = self.m.slot_table();
-                self.f()
-                    .local_get(c)
-                    .i32_load(word(4))
-                    .call_indirect(table, ty);
+                self.f().local_get(c).i32_load(word(4));
+                self.traced(e.span, |g| _ = g.f().call_indirect(table, ty));
                 self.release_local(c, &callee.ty);
                 self.free.push(c);
             }
@@ -2073,7 +2081,7 @@ impl<'p> Gen<'p> {
             }
         }
         let func = self.base + id as u32;
-        self.f().call(func);
+        self.traced(span, |g| _ = g.f().call(func));
         let mut saved = Vec::new();
         for (place, ..) in written.iter().rev() {
             saved.push(self.set_temp(place.ty()));
