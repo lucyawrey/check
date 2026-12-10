@@ -202,7 +202,7 @@ pub fn slice(s: &str, start: i64, end: i64, inclusive: bool) -> &str {
 pub struct Random(u64);
 
 impl Random {
-    pub fn new(seed: u64) -> Random {
+    pub const fn new(seed: u64) -> Random {
         Random(seed)
     }
 

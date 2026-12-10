@@ -1132,6 +1132,7 @@ fn run_files(files: &[(&str, &str)], allow_private: bool) -> (Report, Vec<u8>) {
         files[0].0,
         &mem,
         allow_private,
+        None,
         &mut Cursor::new(Vec::new()),
         &mut out,
     );

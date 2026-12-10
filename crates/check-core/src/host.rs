@@ -11,6 +11,7 @@ use crate::value::{Record, Value};
 pub struct Io<'a> {
     pub input: &'a mut dyn BufRead,
     pub output: &'a mut dyn Write,
+    pub random: &'a mut check_runtime::Random,
 }
 
 pub type HostFn = fn(&mut Io, Vec<Value>, Span) -> Result<Value, Flow>;
@@ -18,6 +19,16 @@ pub type HostFn = fn(&mut Io, Vec<Value>, Span) -> Result<Value, Flow>;
 pub const FUNCTIONS: &[(&str, HostFn)] = &[
     ("check.std.panic", stop),
     ("check.cli.input", input),
+    ("check.cli.random", |io, a, span| match a[0] {
+        Value::Range(lo, hi, inclusive) => match io.random.int(lo, hi, inclusive) {
+            Ok(n) => Ok(Value::Int(n)),
+            Err(p) => panic(crate::interp::panic_code(p), span),
+        },
+        _ => Ok(Value::Void),
+    }),
+    ("check.cli.randomFloat", |io, _, _| {
+        Ok(Value::Float(io.random.float()))
+    }),
     ("String.upper", |_, a, _| {
         Ok(Value::Str(text(&a[0]).to_uppercase().into()))
     }),

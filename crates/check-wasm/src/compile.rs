@@ -1217,6 +1217,8 @@ impl<'p> Gen<'p> {
         f.call(main);
         let start = self.m.func(&[], &[], &[], &body);
         self.m.export_func("_start", start);
+        let seed_random = self.rt("check_seed_random");
+        self.m.export_func("check_seed_random", seed_random);
     }
 
     fn literal(&mut self, text: &str) {

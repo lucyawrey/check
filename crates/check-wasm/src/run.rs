@@ -59,6 +59,7 @@ impl std::error::Error for HostPanic {}
 
 pub fn execute(
     wasm: &[u8],
+    seed: u64,
     stdin: impl StdinStream + 'static,
     stdout: impl StdoutStream + 'static,
 ) -> wasmtime::Result<Executed> {
@@ -84,6 +85,8 @@ pub fn execute(
     let ctx = WasiCtxBuilder::new().stdin(stdin).stdout(stdout).build_p1();
     let mut store = Store::new(&engine, ctx);
     let instance = linker.instantiate(&mut store, &module)?;
+    let seed_random = instance.get_typed_func::<i64, ()>(&mut store, "check_seed_random")?;
+    seed_random.call(&mut store, seed as i64)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
     let ended = match start.call(&mut store, ()) {
         Ok(()) => Ended::Finished,
@@ -118,6 +121,7 @@ pub fn run_program(
     entry: &str,
     files: &dyn Files,
     allow_private: bool,
+    seed: Option<u64>,
     stdin: impl StdinStream + 'static,
     stdout: impl StdoutStream + 'static,
 ) -> Report {
@@ -139,7 +143,14 @@ pub fn run_program(
             }
         }
     };
-    let (outcome, panic_text) = match compiled.map(|wasm| execute(&wasm, stdin, stdout)) {
+    let (outcome, panic_text) = match compiled.map(|wasm| {
+        execute(
+            &wasm,
+            seed.unwrap_or_else(check_core::fresh_seed),
+            stdin,
+            stdout,
+        )
+    }) {
         None => (Outcome::CheckFailed, None),
         Some(Ok(Executed { ended, .. })) => match ended {
             Ended::Finished => (Outcome::Finished, None),

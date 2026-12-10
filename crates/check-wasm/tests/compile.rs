@@ -16,6 +16,7 @@ fn run_wasm(src: &str, input: &str) -> (Report, String) {
         "test.check",
         &files,
         false,
+        None,
         MemoryInputPipe::new(input.to_string()),
         stdout.clone(),
     );

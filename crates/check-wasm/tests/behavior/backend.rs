@@ -31,24 +31,25 @@ pub fn run_source(
     output: &mut dyn Write,
 ) -> Report {
     let files = MemFiles(HashMap::from([(path.to_string(), src.to_string())]));
-    run_program(path, &files, false, input, output)
+    run_program(path, &files, false, None, input, output)
 }
 
 pub fn run_program(
     entry: &str,
     files: &dyn Files,
     allow_private: bool,
+    seed: Option<u64>,
     input: &mut dyn BufRead,
     output: &mut dyn Write,
 ) -> Report {
     if !applies() {
-        return check_core::run_program(entry, files, allow_private, input, output);
+        return check_core::run_program(entry, files, allow_private, seed, input, output);
     }
     let mut bytes = Vec::new();
     input.read_to_end(&mut bytes).expect("test input");
     let stdout = MemoryOutputPipe::new(usize::MAX);
     let stdin = MemoryInputPipe::new(bytes);
-    let report = check_wasm::run_program(entry, files, allow_private, stdin, stdout.clone());
+    let report = check_wasm::run_program(entry, files, allow_private, seed, stdin, stdout.clone());
     output.write_all(&stdout.contents()).expect("test output");
     report
 }

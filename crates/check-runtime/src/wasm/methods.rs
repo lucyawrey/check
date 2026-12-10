@@ -253,6 +253,27 @@ rounding! {
     check_float_truncate => f64::trunc,
 }
 
+static RANDOM: Mutex<crate::Random> = Mutex::new(crate::Random::new(0));
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_seed_random(seed: i64) {
+    *RANDOM.lock().expect("one thread") = crate::Random::new(seed as u64);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_random(range: *const u8, at: u32) -> i64 {
+    let (lo, hi, inclusive) = range_parts(range);
+    let mut random = RANDOM.lock().expect("one thread");
+    random
+        .int(lo, hi, inclusive)
+        .unwrap_or_else(|p| stop(p, at))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_randomfloat(_: u32) -> f64 {
+    RANDOM.lock().expect("one thread").float()
+}
+
 struct Input {
     pending: Vec<u8>,
     ended: bool,

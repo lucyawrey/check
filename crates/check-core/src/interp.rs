@@ -87,6 +87,7 @@ pub struct Interpreter<'a> {
     budget: Option<u64>,
     input: &'a mut dyn BufRead,
     output: &'a mut dyn Write,
+    random: check_runtime::Random,
 }
 
 const MAX_DEPTH: usize = 10_000;
@@ -117,10 +118,11 @@ pub fn run(
     program: &[Stmt],
     library: &[Stmt],
     info: &Info,
+    seed: u64,
     input: &mut dyn BufRead,
     output: &mut dyn Write,
 ) -> Result<Option<(Span, Option<String>)>, Panic> {
-    let mut interp = match start(program, library, info, input, output) {
+    let mut interp = match start(program, library, info, seed, input, output) {
         Ok(interp) => interp,
         Err(Flow::Stop(span, err)) => return Ok(Some((span, err))),
         Err(Flow::Panic(p)) => return Err(p),
@@ -147,7 +149,7 @@ pub fn eval_data(
     id: NodeId,
 ) -> Result<Value, Panic> {
     let (mut input, mut output) = (std::io::empty(), std::io::sink());
-    let mut interp = match start(program, library, info, &mut input, &mut output) {
+    let mut interp = match start(program, library, info, 0, &mut input, &mut output) {
         Ok(interp) => interp,
         Err(Flow::Stop(span, reason)) => {
             return Err(Panic {
@@ -172,6 +174,7 @@ fn start<'a>(
     program: &[Stmt],
     library: &[Stmt],
     info: &'a Info,
+    seed: u64,
     input: &'a mut dyn BufRead,
     output: &'a mut dyn Write,
 ) -> Result<Interpreter<'a>, Flow> {
@@ -191,6 +194,7 @@ fn start<'a>(
         budget: Some(DATA_BUDGET),
         input,
         output,
+        random: check_runtime::Random::new(seed),
     };
     // Data values are built in load order, after member consts.
     let mut data = Vec::new();
@@ -1965,6 +1969,7 @@ impl Interpreter<'_> {
             let mut io = Io {
                 input: &mut *self.input,
                 output: &mut *self.output,
+                random: &mut self.random,
             };
             return Ok((f(&mut io, values, span)?, Vec::new()));
         };
