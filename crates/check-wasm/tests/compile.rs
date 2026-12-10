@@ -136,6 +136,7 @@ fn stays_bounded(src: &str) {
     let stdout = MemoryOutputPipe::new(1 << 10);
     let run = execute(
         &compile(&program, RUNTIME).unwrap(),
+        0,
         std::io::empty(),
         stdout.clone(),
     )
