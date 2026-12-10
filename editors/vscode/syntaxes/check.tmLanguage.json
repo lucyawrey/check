@@ -45,6 +45,11 @@
 				},
 				{ "name": "string.quoted.double.raw.check", "begin": "\\br\"", "end": "\"" },
 				{
+					"name": "string.quoted.single.check",
+					"match": "'(\\\\(u\\{[0-9A-Fa-f]*\\}|.)|[^'\\\\])'",
+					"captures": { "1": { "patterns": [{ "name": "constant.character.escape.check", "match": "\\\\(u\\{[0-9A-Fa-f]*\\}|.)" }] } }
+				},
+				{
 					"name": "string.quoted.double.check",
 					"begin": "\"",
 					"end": "\"",
