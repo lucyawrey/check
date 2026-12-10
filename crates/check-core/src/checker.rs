@@ -5,12 +5,14 @@ use crate::copy::Text;
 use crate::diag::{Code, Diagnostic, Edit, Severity, Sources, Span};
 use crate::types::{FieldShape, Shape, Show, Subst, Ty};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Coercion {
     pub list_to_record: bool,
     pub to_dyn: bool,
     pub to_float: bool,
     pub maybe_to_float: bool,
+    /// The interface type a value without a type id of its own becomes, for the WASM backend.
+    pub to_interface: Option<Ty>,
     pub wraps: usize,
     /// Wraps the value in `Ok` after any `Some`s, for a function that infers a `Result`.
     pub ok: bool,
@@ -419,6 +421,11 @@ pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Ve
         .flat_map(|m| m.values_mut())
     {
         *ty = checker.subst.resolve(ty);
+    }
+    for c in checker.info.coercions.values_mut() {
+        if let Some(ty) = &mut c.to_interface {
+            *ty = checker.subst.resolve(ty);
+        }
     }
     let shapes = checker.info.shapes.values_mut();
     for field in shapes.flat_map(|s| &mut s.variants).flat_map(|(_, f)| f) {
@@ -1468,6 +1475,29 @@ impl Checker<'_> {
 
     /// Whether a value of type `a` can be used as an `e`: unifying them, but letting a type
     /// stand for an interface it implements, in lists and `Maybe`s too.
+    fn conforms_boxing(&mut self, id: NodeId, a: &Ty, e: &Ty) -> bool {
+        if !self.conforms(a, e) {
+            return false;
+        }
+        if self.boxes(a, e) {
+            self.info.coercions.entry(id).or_default().to_interface = Some(e.clone());
+        }
+        true
+    }
+
+    fn boxes(&self, a: &Ty, e: &Ty) -> bool {
+        match (self.subst.shallow(a), self.subst.shallow(e)) {
+            (Ty::List(x), Ty::List(y)) | (Ty::Maybe(x), Ty::Maybe(y)) => self.boxes(&x, &y),
+            (Ty::Named(n, _), _)
+                if self.types.contains_key(&n) || self.interfaces.contains_key(&n) =>
+            {
+                false
+            }
+            (Ty::Error | Ty::Never | Ty::Var(_), _) => false,
+            (_, e) => self.is_interface(&e),
+        }
+    }
+
     fn conforms(&mut self, a: &Ty, e: &Ty) -> bool {
         let (a, e) = (self.subst.shallow(a), self.subst.shallow(e));
         match (&a, &e) {
@@ -1668,7 +1698,7 @@ impl Checker<'_> {
                 self.info.coercions.entry(id).or_default().to_dyn = true;
                 true
             }
-            (Ty::Maybe(_), Ty::Maybe(_)) => self.conforms(&a, &e),
+            (Ty::Maybe(_), Ty::Maybe(_)) => self.conforms_boxing(id, &a, &e),
             (_, Ty::Named(n, _))
                 if n == DYN
                     && a != e
@@ -1687,7 +1717,7 @@ impl Checker<'_> {
                     false
                 }
             }
-            _ => self.conforms(&a, &e),
+            _ => self.conforms_boxing(id, &a, &e),
         }
     }
 

@@ -8,8 +8,8 @@ use crate::checker::{
 };
 use crate::diag::{Code, Diagnostic, Span};
 use crate::ir::{
-    Arg, CELL, Class, Enum, Expr, ExprKind, Func, FuncId, GlobalId, ListOp, LocalId, Panic, Place,
-    Program, Root, Step, Variant,
+    Arg, BOXED, CELL, Class, Enum, Expr, ExprKind, Func, FuncId, GlobalId, ListOp, LocalId, Panic,
+    Place, Program, Root, Step, Variant,
 };
 use crate::types::{Show, Ty};
 
@@ -360,6 +360,26 @@ enum Given<'a> {
     Value(Expr),
 }
 
+fn type_name(ty: &Ty) -> &str {
+    match ty {
+        Ty::Int => "Int",
+        Ty::Float => "Float",
+        Ty::Bool => "Bool",
+        Ty::Str => "String",
+        Ty::List(_) => "List",
+        Ty::Maybe(_) => MAYBE,
+        Ty::Named(name, _) => name,
+        _ => "",
+    }
+}
+
+fn unboxed(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::Named(name, args) if name == BOXED => &args[0],
+        ty => ty,
+    }
+}
+
 fn is_dyn(ty: &Ty) -> bool {
     matches!(ty, Ty::Named(n, _) if n == DYN)
 }
@@ -483,10 +503,20 @@ impl<'a> Lowerer<'a> {
                 });
             return true;
         }
+        if name == BOXED {
+            (self.classes)
+                .entry(name.to_string())
+                .or_insert_with(|| Class {
+                    params: vec!["T".to_string()],
+                    fields: vec![("value".to_string(), Ty::Param("T".to_string()))],
+                    shared: false,
+                    eq: false,
+                });
+            self.concrete_type(Ty::Named(name.to_string(), args.to_vec()));
+            return true;
+        }
         if self.interfaces.contains(name) {
-            return !(self.info.implements.iter()).any(|(ty, ifaces)| {
-                ifaces.contains(name) && !self.info.shapes.contains_key(ty.as_str())
-            });
+            return true;
         }
         let Some(shape) = self.info.shapes.get(name) else {
             return false;
@@ -616,11 +646,9 @@ impl<'a> Lowerer<'a> {
 
     fn implementers_of(&self, interface: &str) -> Vec<Ty> {
         (self.concrete.iter())
-            .filter(|ty| match ty {
-                Ty::Named(name, _) => {
-                    (self.info.implements.get(name)).is_some_and(|i| i.contains(interface))
-                }
-                _ => false,
+            .filter(|ty| {
+                (self.info.implements.get(type_name(unboxed(ty))))
+                    .is_some_and(|i| i.contains(interface))
             })
             .cloned()
             .collect()
@@ -638,17 +666,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn method_decl(&self, ty: &Ty, name: &str) -> Option<&'a FuncDecl> {
-        let type_name = match ty {
-            Ty::Int => "Int",
-            Ty::Float => "Float",
-            Ty::Bool => "Bool",
-            Ty::Str => "String",
-            Ty::List(_) => "List",
-            Ty::Maybe(_) => MAYBE,
-            Ty::Named(name, _) => name,
-            _ => "",
-        };
-        let key = format!("{type_name}.{name}");
+        let key = format!("{}.{name}", type_name(unboxed(ty)));
         let key = self.info.aliases.get(&key).unwrap_or(&key);
         self.decls.get(key.as_str()).copied()
     }
@@ -724,14 +742,27 @@ impl<'a> Lowerer<'a> {
         let mut chain = expr(Ty::Never, span, ExprKind::Unreachable);
         for c in self.implementers_of(iface_name) {
             let this = expr(interface.clone(), span, ExprKind::Local(0));
+            let default = format!("{}.{name}", type_name(unboxed(&c)));
+            let inner = match self.info.aliases.contains_key(&default) {
+                true => c.clone(),
+                false => unboxed(&c).clone(),
+            };
+            let value = match inner == c {
+                true => retyped(this.clone(), c.clone()),
+                false => expr(
+                    inner.clone(),
+                    span,
+                    ExprKind::Field(Box::new(retyped(this.clone(), c.clone())), 0),
+                ),
+            };
             let call = match self.field_index(&c, name) {
                 Some((i, ty)) if self.method_decl(&c, name).is_none() => {
-                    let kind = ExprKind::Field(Box::new(retyped(this.clone(), c.clone())), i);
+                    let kind = ExprKind::Field(Box::new(value), i);
                     uncell(expr(ty, span, kind))
                 }
                 _ => {
-                    let id = self.method_instance(&c, name, span)?;
-                    let mut call_args = vec![Arg::Value(retyped(this.clone(), c.clone()))];
+                    let id = self.method_instance(&inner, name, span)?;
+                    let mut call_args = vec![Arg::Value(value)];
                     for (i, ty) in locals.iter().enumerate().skip(1) {
                         call_args.push(Arg::Value(expr(ty.clone(), span, ExprKind::Local(i))));
                     }
@@ -1217,6 +1248,9 @@ impl<'a> Lowerer<'a> {
             }
             if c.to_float {
                 lowered = to_float(lowered);
+            }
+            if let Some(target) = &c.to_interface {
+                lowered = self.boxed_as(lowered, &settled(target.substitute(&self.type_args)))?;
             }
             for _ in 0..c.wraps {
                 lowered = some(lowered);
@@ -3525,6 +3559,59 @@ impl<'a> Lowerer<'a> {
             None => record,
         });
         Ok(ExprKind::Seq(items))
+    }
+
+    fn boxed_as(&mut self, value: Expr, target: &Ty) -> Lowered<Expr> {
+        let span = value.span;
+        match (value.ty.clone(), target) {
+            (ty, _) if ty == *target => Ok(value),
+            (Ty::Maybe(_), Ty::Maybe(inner)) => {
+                let (bind, read) = self.subject(value);
+                let is_some = expr(Ty::Bool, span, ExprKind::IsSome(Box::new(read.clone())));
+                let test = expr(Ty::Bool, span, ExprKind::Seq(vec![bind, is_some]));
+                let item = expr(*inner.clone(), span, ExprKind::Unwrap(Box::new(read)));
+                let item = some(self.boxed_as(item, inner)?);
+                let none = expr(target.clone(), span, ExprKind::None);
+                let kind = ExprKind::If(Box::new(test), Box::new(item), Some(Box::new(none)));
+                Ok(expr(target.clone(), span, kind))
+            }
+            (Ty::List(elem), Ty::List(inner)) => {
+                let out = self.local(target.clone());
+                let var = self.local(*elem.clone());
+                let item = expr(*elem, span, ExprKind::Local(var));
+                let item = self.boxed_as(item, inner)?;
+                let place = self.root_place(Root::Local(out));
+                let push = expr(
+                    Ty::Void,
+                    span,
+                    ExprKind::ListOp(ListOp::Push, place, vec![item]),
+                );
+                let walk = ExprKind::ForList {
+                    var,
+                    list: Box::new(value),
+                    body: Box::new(push),
+                };
+                let items = vec![
+                    expr(
+                        Ty::Void,
+                        span,
+                        ExprKind::Let(
+                            out,
+                            Box::new(expr(target.clone(), span, ExprKind::List(Vec::new()))),
+                        ),
+                    ),
+                    expr(Ty::Void, span, walk),
+                    expr(target.clone(), span, ExprKind::Local(out)),
+                ];
+                Ok(expr(target.clone(), span, ExprKind::Block(items)))
+            }
+            (ty, Ty::Named(..)) => {
+                let boxed = self.supported(&Ty::Named(BOXED.to_string(), vec![ty]), span)?;
+                let record = expr(boxed, span, ExprKind::Record(vec![value]));
+                Ok(expr(target.clone(), span, ExprKind::Block(vec![record])))
+            }
+            _ => unsupported(span),
+        }
     }
 
     fn initialized(&mut self, record: Expr, decl: &'a ClassDecl, span: Span) -> Lowered<Expr> {

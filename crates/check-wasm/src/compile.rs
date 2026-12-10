@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, HashMap};
 use check_core::ast::{BinOp, UnOp};
 use check_core::checker::{MAP, SET, SHARED};
 use check_core::diag::{Code, Diagnostic, Span};
-use check_core::ir::{Arg, CELL, Enum, Expr, ExprKind, Func, ListOp, Place, Program, Root, Step};
+use check_core::ir::{
+    Arg, BOXED, CELL, Enum, Expr, ExprKind, Func, ListOp, Place, Program, Root, Step,
+};
 use check_core::types::{Show, Ty};
 use check_runtime::Panic;
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
@@ -305,6 +307,16 @@ impl<'p> Gen<'p> {
                 .map(|&id| self.program.types[id - 1].clone())
                 .collect(),
         )
+    }
+
+    fn unbox(&mut self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Named(name, args) if name == BOXED => {
+                self.load(&args[0], field_offset(0));
+                args[0].clone()
+            }
+            ty => ty.clone(),
+        }
     }
 
     fn on_type(&mut self, value: u32, ty: &Ty, body: impl FnOnce(&mut Self)) {
@@ -643,6 +655,7 @@ impl<'p> Gen<'p> {
                 for c in self.implementers(ty).expect("an interface") {
                     self.on_type(0, &c, |g| {
                         g.f().local_get(0);
+                        let c = g.unbox(&c);
                         g.text_code(&c);
                         g.f().return_();
                     });
@@ -802,7 +815,10 @@ impl<'p> Gen<'p> {
                     .end();
                 for c in self.implementers(ty).expect("an interface") {
                     self.on_type(0, &c, |g| {
-                        g.f().local_get(0).local_get(1);
+                        g.f().local_get(0);
+                        g.unbox(&c);
+                        g.f().local_get(1);
+                        let c = g.unbox(&c);
                         g.eq_value(&c);
                         g.f().return_();
                     });

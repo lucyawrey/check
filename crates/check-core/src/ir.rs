@@ -7,6 +7,7 @@ use crate::diag::Span;
 use crate::types::Ty;
 
 pub const CELL: &str = "shared cell";
+pub const BOXED: &str = "boxed";
 
 pub type FuncId = usize;
 pub type LocalId = usize;

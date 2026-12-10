@@ -758,3 +758,23 @@ fn memory_stays_bounded_with_refs() {
          \x20 for ref row in rows {\n    ref cell = row.cells[0]\n    cell = \"c{i}\"\n    if i mod 2 == 0 { break }\n  }\n}\nprint(rows)",
     );
 }
+
+#[test]
+fn built_in_types_behave_the_same_as_interface_values() {
+    same(
+        "interface Shape {\n  func area() -> Float\n  func describe() -> String { \"area {this.area()}\" }\n}\n\
+         class Square(side: Float)\nimplement Shape for Square { func area() -> Float { this.side * this.side } }\n\
+         implement Shape for Int { func area() -> Float { this.toFloat() } }\n\
+         implement Shape for List<T> { func area() -> Float { this.length().toFloat() } }\n\
+         let shapes: Shape[] = [3, Square(2.0), [1, 2]]\nfor s in shapes { print(s.describe()) }\n\
+         let xs = [4, 5]\nlet more: Shape[] = xs\nprint(more.length())\nlet one: Shape? = 6\nprint(one?.area())\nlet t: Shape = 7\nprint(t)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_boxed_interface_values() {
+    stays_bounded(
+        "interface Shape {\n  func area() -> Float\n}\nimplement Shape for String { func area() -> Float { 1.0 } }\n\
+         var total = 0.0\nfor i in 0..3000 {\n  let names = [\"a{i}\", \"b\"]\n  let shapes: Shape[] = names\n  for s in shapes { total += s.area() }\n}\nprint(total)",
+    );
+}
