@@ -78,6 +78,22 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
         Ok(Value::Str(char(&a[0]).to_string().into()))
     }),
     ("Char.compare", compare),
+    ("Int.toString", |_, a, _| Ok(Value::Str(a[0].code().into()))),
+    ("Float.toString", |_, a, _| {
+        Ok(Value::Str(a[0].code().into()))
+    }),
+    ("Float.sqrt", |_, a, _| {
+        Ok(Value::Float(float(&a[0]).sqrt()))
+    }),
+    ("Float.fixed", |_, a, span| {
+        let Value::Int(digits) = a[1] else {
+            return Ok(Value::Void);
+        };
+        match check_runtime::fixed(float(&a[0]), digits) {
+            Ok(text) => Ok(Value::Str(text.into())),
+            Err(p) => panic(crate::interp::panic_code(p), span),
+        }
+    }),
     ("Int.compare", compare),
     ("Float.compare", compare),
     ("String.compare", compare),
@@ -141,6 +157,13 @@ fn text(v: &Value) -> &str {
     match v {
         Value::Str(s) => s,
         _ => "",
+    }
+}
+
+fn float(v: &Value) -> f64 {
+    match v {
+        Value::Float(f) => *f,
+        _ => 0.0,
     }
 }
 

@@ -203,6 +203,26 @@ pub extern "C" fn check_char_tostring(c: u32, _: u32) -> Str {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn check_int_tostring(n: i64, _: u32) -> Str {
+    super::check_int_text(n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_float_tostring(f: f64, _: u32) -> Str {
+    super::check_float_text(f)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_float_sqrt(f: f64, _: u32) -> f64 {
+    f.sqrt()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_float_fixed(f: f64, digits: i64, at: u32) -> Str {
+    Str::new(&crate::fixed(f, digits).unwrap_or_else(|p| stop(p, at)))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn check_int_tofloat(n: i64, _: u32) -> f64 {
     n as f64
 }
