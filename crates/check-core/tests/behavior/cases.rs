@@ -5,7 +5,9 @@ use check_core::ast::Stmt;
 use check_core::copy::Text;
 use check_core::diag::Severity;
 use check_core::modules::{MemFiles, entry_of};
-use check_core::{Outcome, Report, run_program, run_source};
+use check_core::{Outcome, Report};
+
+use crate::backend::{run_program, run_source};
 
 fn output(src: &str) -> String {
     let mut out = Vec::new();
@@ -953,6 +955,14 @@ fn a_copy_changes_only_the_named_fields() {
             "{src}"
         );
     }
+}
+
+#[test]
+fn a_rest_parameter_uses_its_default_only_when_no_rest_arguments_are_given() {
+    let src = "func names(first: Int, ...xs: List<String> = [\"none\"]) -> String { \"{first} {xs}\" }\n\
+               class Bag(a: Int, ...items: List<Int> = [7])\n\
+               print(names(1))\nprint(names(2, \"a\", \"b\"))\nprint(Bag(1).items)\nprint(Bag(1, 2).items)";
+    assert_eq!(output(src), "1 [\"none\"]\n2 [\"a\", \"b\"]\n[7]\n[2]");
 }
 
 #[test]
@@ -2995,6 +3005,17 @@ fn until_its_last_use_a_ref_binding_is_the_only_way_to_its_target() {
 }
 
 #[test]
+fn a_let_needs_a_value_to_name() {
+    for src in [
+        "func nothing() {}\nlet v = nothing()",
+        "var v = print(\"hi\")",
+        "func f() {\n  let v = print(\"hi\")\n}",
+    ] {
+        assert_eq!(first_error(src), "no_value_to_bind", "{src}");
+    }
+}
+
+#[test]
 fn a_ref_binding_needs_a_var_place() {
     assert_eq!(
         first_error(&format!("{GAME}let game = Game([], 0)\nref s = game.score")),
@@ -4114,4 +4135,35 @@ print(d as Note)"#;
         output(src),
         "Some(Note(title = \"a\", tags = [\"x\", \"y\"]))"
     );
+}
+
+#[test]
+fn and_and_or_skip_a_right_side_that_could_leave_the_function() {
+    assert_eq!(
+        output(
+            "func g() -> Bool? {\n  print(\"g called\")\n  None\n}\nfunc f(x: Bool) -> Bool? {\n  Some(x and (try g()))\n}\nfunc h(x: Bool) -> Bool? {\n  Some(x or (try g()))\n}\nprint(f(false))\nprint(h(true))\nfor i in 0..3 {\n  if i == 0 or (if i == 0 { break } else { true }) {\n    print(\"loop {i}\")\n  }\n}\n"
+        ),
+        "Some(false)\nSome(true)\nloop 0\nloop 1\nloop 2"
+    );
+}
+
+#[test]
+fn a_call_with_try_in_an_argument_still_runs_ref_indexes_and_values_in_order() {
+    assert_eq!(
+        output(
+            "func idx() -> Int {\n  print(\"idx\")\n  0\n}\nfunc val(s: String) -> String {\n  print(\"val\")\n  s\n}\nfunc maybe(s: String) -> Int? { Int.parse(s) }\nfunc bump(ref n: Int, s: String, k: Int) {\n  n += k\n}\nfunc go(s: String) -> Int? {\n  var xs = [1, 2]\n  bump(xs[idx()], val(s), try maybe(s))\n  print(xs)\n  Some(1)\n}\nprint(go(\"5\"))\n"
+        ),
+        "idx\nval\n[6, 2]\nSome(1)"
+    );
+}
+
+#[test]
+fn a_name_bound_to_a_value_that_never_arrives_can_still_be_used() {
+    assert_eq!(
+        output(
+            "func pick(n: Int) -> Int {\n  let x = if n > 0 { return 1 } else { return 2 }\n  print(x)\n  x\n}\nprint(pick(1))"
+        ),
+        "1"
+    );
+    panics_with("let y = panic(\"boom\")\nlet z = y", "panic_called");
 }

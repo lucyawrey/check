@@ -1,8 +1,13 @@
 use std::collections::HashMap;
 
+pub use check_runtime::Panic;
+
 use crate::ast::{BinOp, UnOp};
 use crate::diag::Span;
 use crate::types::Ty;
+
+pub const CELL: &str = "shared cell";
+pub const BOXED: &str = "boxed";
 
 pub type FuncId = usize;
 pub type LocalId = usize;
@@ -13,11 +18,27 @@ pub struct Program {
     pub globals: Vec<Ty>,
     pub main: FuncId,
     pub classes: HashMap<String, Class>,
+    pub enums: HashMap<String, Enum>,
+    pub types: Vec<Ty>,
+    pub implementers: HashMap<String, Vec<usize>>,
+    pub to_string: HashMap<String, FuncId>,
+}
+
+pub struct Enum {
+    pub params: Vec<String>,
+    pub variants: Vec<Variant>,
+}
+
+pub struct Variant {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
 }
 
 pub struct Class {
     pub params: Vec<String>,
     pub fields: Vec<(String, Ty)>,
+    pub shared: bool,
+    pub eq: bool,
 }
 
 pub struct Func {
@@ -27,9 +48,10 @@ pub struct Func {
     pub locals: Vec<Ty>,
     pub ret: Ty,
     pub body: Expr,
+    pub captures: Option<Vec<Ty>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Root {
     Local(LocalId),
     Global(GlobalId),
@@ -39,6 +61,7 @@ pub enum Root {
 pub enum Step {
     Field(usize),
     Index(Expr),
+    Key(Expr),
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +89,9 @@ pub enum ListOp {
     Pop,
     Insert,
     RemoveAt,
+    Put,
+    Add,
+    Remove,
 }
 
 #[derive(Debug, Clone)]
@@ -101,7 +127,7 @@ pub enum ExprKind {
         var: LocalId,
         start: Box<Expr>,
         end: Box<Expr>,
-        inclusive: bool,
+        inclusive: Box<Expr>,
         body: Box<Expr>,
     },
     Break,
@@ -111,11 +137,33 @@ pub enum ExprKind {
     None,
     Coalesce(Box<Expr>, Box<Expr>),
     OrPanic(Box<Expr>, Box<Expr>),
-    Panic(Box<Expr>),
+    Panic(Panic, Box<Expr>),
+    Stop(Option<Box<Expr>>),
+    Same(Box<Expr>, Box<Expr>),
+    Variant(usize, Vec<Expr>),
+    IsVariant(Box<Expr>, usize),
+    VariantField(Box<Expr>, usize, usize),
+    IsSome(Box<Expr>),
+    Unwrap(Box<Expr>),
+    Bind(LocalId, Box<Expr>),
+    Declare(LocalId),
+    Seq(Vec<Expr>),
+    Slice(Box<Expr>, usize, usize),
+    Unreachable,
+    Lambda {
+        func: FuncId,
+        captures: Vec<Expr>,
+        sig: String,
+    },
+    CallValue(Box<Expr>, Vec<Expr>),
+    Capture(usize),
+    IsType(Box<Expr>, usize),
     Record(Vec<Expr>),
     Field(Box<Expr>, usize),
     List(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
+    Empty,
+    Contains(Box<Expr>, Box<Expr>),
     Length(Box<Expr>),
     Write(Place, Box<Expr>),
     ListOp(ListOp, Place, Vec<Expr>),
@@ -124,4 +172,85 @@ pub enum ExprKind {
         list: Box<Expr>,
         body: Box<Expr>,
     },
+}
+
+impl Expr {
+    pub fn may_exit(&self) -> bool {
+        let place = |p: &Place| {
+            (p.steps.iter())
+                .any(|(step, _)| matches!(step, Step::Index(e) | Step::Key(e) if e.may_exit()))
+        };
+        let args = |args: &[Arg]| {
+            args.iter().any(|a| match a {
+                Arg::Value(e) => e.may_exit(),
+                Arg::Ref(p) => place(p),
+            })
+        };
+        let any = |items: &[Expr]| items.iter().any(Expr::may_exit);
+        match &self.kind {
+            ExprKind::Break | ExprKind::Continue | ExprKind::Return(_) => true,
+            ExprKind::Let(_, e)
+            | ExprKind::SetLocal(_, e)
+            | ExprKind::SetGlobal(_, e)
+            | ExprKind::ToFloat(e)
+            | ExprKind::Text(e)
+            | ExprKind::Unary(_, e)
+            | ExprKind::Print(e)
+            | ExprKind::Some(e)
+            | ExprKind::Panic(_, e)
+            | ExprKind::IsVariant(e, _)
+            | ExprKind::VariantField(e, ..)
+            | ExprKind::IsSome(e)
+            | ExprKind::Unwrap(e)
+            | ExprKind::Bind(_, e)
+            | ExprKind::Slice(e, ..)
+            | ExprKind::IsType(e, _)
+            | ExprKind::Field(e, _)
+            | ExprKind::Length(e) => e.may_exit(),
+            ExprKind::Binary(_, a, b)
+            | ExprKind::Coalesce(a, b)
+            | ExprKind::OrPanic(a, b)
+            | ExprKind::Same(a, b)
+            | ExprKind::Index(a, b)
+            | ExprKind::Contains(a, b)
+            | ExprKind::While(a, b) => a.may_exit() || b.may_exit(),
+            ExprKind::If(a, b, c) => {
+                a.may_exit() || b.may_exit() || c.as_ref().is_some_and(|c| c.may_exit())
+            }
+            ExprKind::ForRange {
+                start,
+                end,
+                inclusive,
+                body,
+                ..
+            } => start.may_exit() || end.may_exit() || inclusive.may_exit() || body.may_exit(),
+            ExprKind::ForList { list, body, .. } => list.may_exit() || body.may_exit(),
+            ExprKind::Stop(e) => e.as_ref().is_some_and(|e| e.may_exit()),
+            ExprKind::Concat(items)
+            | ExprKind::External(_, items)
+            | ExprKind::Block(items)
+            | ExprKind::Seq(items)
+            | ExprKind::Variant(_, items)
+            | ExprKind::Record(items)
+            | ExprKind::List(items)
+            | ExprKind::Lambda {
+                captures: items, ..
+            } => any(items),
+            ExprKind::CallValue(f, items) => f.may_exit() || any(items),
+            ExprKind::Call(_, a) => args(a),
+            ExprKind::Write(p, e) => place(p) || e.may_exit(),
+            ExprKind::ListOp(_, p, items) => place(p) || any(items),
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Local(_)
+            | ExprKind::Global(_)
+            | ExprKind::None
+            | ExprKind::Declare(_)
+            | ExprKind::Unreachable
+            | ExprKind::Capture(_)
+            | ExprKind::Empty => false,
+        }
+    }
 }

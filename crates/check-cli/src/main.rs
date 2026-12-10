@@ -150,7 +150,7 @@ fn run(path: &str, backend: Backend) -> ExitCode {
             run_program(&path, &Disk, false, &mut input, &mut io::stdout())
         }
         #[cfg(feature = "wasm")]
-        Backend::Wasm => check_wasm::run_program(&path, &Disk, false, io::stdout()),
+        Backend::Wasm => check_wasm::run_program(&path, &Disk, false, io::stdin(), io::stdout()),
     };
     eprint!("{}", render(&report, false, color()));
     match report.outcome {
@@ -309,18 +309,19 @@ enum Tested {
 fn run_test(dir: &Path, backend: Backend) -> Result<Tested, String> {
     let file = test_file(dir)?;
     let path = file.display().to_string();
+    let input = fs::read(dir.join("input.txt")).unwrap_or_default();
     let (report, stdout) = match backend {
         Backend::Interpreter => {
-            let input = fs::read_to_string(dir.join("input.txt")).unwrap_or_default();
-            let mut reader = BufReader::new(Cursor::new(input.into_bytes()));
+            let mut reader = BufReader::new(Cursor::new(input));
             let mut output = Vec::new();
             let report = run_program(&path, &Disk, true, &mut reader, &mut output);
             (report, String::from_utf8_lossy(&output).to_string())
         }
         #[cfg(feature = "wasm")]
         Backend::Wasm => {
+            let input = check_wasm::MemoryInputPipe::new(input);
             let output = check_wasm::MemoryOutputPipe::new(usize::MAX);
-            let report = check_wasm::run_program(&path, &Disk, true, output.clone());
+            let report = check_wasm::run_program(&path, &Disk, true, input, output.clone());
             (
                 report,
                 String::from_utf8_lossy(&output.contents()).to_string(),

@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
 use wasm_encoder::{
-    CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, ExportKind,
+    CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements, ExportKind,
     ExportSection, Function, FunctionSection, GlobalSection, GlobalType, ImportSection,
-    MemorySection, TableSection, TypeSection, ValType,
+    MemorySection, RefType, TableSection, TableType, TypeSection, ValType,
 };
 use wasmparser::{ExternalKind, Parser, Payload};
 
@@ -14,7 +14,7 @@ pub struct Module {
     types: TypeSection,
     imports: ImportSection,
     functions: FunctionSection,
-    tables: TableSection,
+    table_base: u32,
     memories: MemorySection,
     globals: GlobalSection,
     exports: ExportSection,
@@ -24,6 +24,9 @@ pub struct Module {
     runtime_funcs: HashMap<String, u32>,
     next_func: u32,
     next_global: u32,
+    slots: Vec<u32>,
+    slot_of: HashMap<u32, u32>,
+    func_types: HashMap<(Vec<ValType>, Vec<ValType>), u32>,
 }
 
 impl Module {
@@ -32,7 +35,7 @@ impl Module {
             types: TypeSection::new(),
             imports: ImportSection::new(),
             functions: FunctionSection::new(),
-            tables: TableSection::new(),
+            table_base: 0,
             memories: MemorySection::new(),
             globals: GlobalSection::new(),
             exports: ExportSection::new(),
@@ -42,6 +45,9 @@ impl Module {
             runtime_funcs: HashMap::new(),
             next_func: 0,
             next_global: 0,
+            slots: Vec::new(),
+            slot_of: HashMap::new(),
+            func_types: HashMap::new(),
         };
         m.read_runtime(runtime)
             .expect("the runtime is a valid module");
@@ -67,7 +73,11 @@ impl Module {
                     self.next_func += s.count();
                     r.parse_function_section(&mut self.functions, s)?;
                 }
-                Payload::TableSection(s) => r.parse_table_section(&mut self.tables, s)?,
+                Payload::TableSection(s) => {
+                    for table in s {
+                        self.table_base = table?.ty.initial as u32;
+                    }
+                }
                 Payload::MemorySection(s) => r.parse_memory_section(&mut self.memories, s)?,
                 Payload::GlobalSection(s) => {
                     self.next_global += s.count();
@@ -142,6 +152,33 @@ impl Module {
         self.next_func - 1
     }
 
+    pub fn func_type(&mut self, params: &[ValType], results: &[ValType]) -> u32 {
+        let key = (params.to_vec(), results.to_vec());
+        if let Some(&ty) = self.func_types.get(&key) {
+            return ty;
+        }
+        let ty = self.types.len();
+        self.types
+            .ty()
+            .function(params.iter().copied(), results.iter().copied());
+        self.func_types.insert(key, ty);
+        ty
+    }
+
+    pub fn slot_table(&self) -> u32 {
+        0
+    }
+
+    pub fn slot(&mut self, func: u32) -> u32 {
+        if let Some(&slot) = self.slot_of.get(&func) {
+            return slot;
+        }
+        self.slots.push(func);
+        let slot = self.table_base + self.slots.len() as u32 - 1;
+        self.slot_of.insert(func, slot);
+        slot
+    }
+
     pub fn passive_data(&mut self, bytes: &[u8]) -> u32 {
         self.data.passive(bytes.iter().copied());
         self.data.len() - 1
@@ -151,13 +188,30 @@ impl Module {
         self.exports.export(name, ExportKind::Func, func);
     }
 
-    pub fn finish(self) -> Vec<u8> {
+    pub fn finish(mut self) -> Vec<u8> {
+        let size = (self.table_base as usize + self.slots.len()) as u64;
+        let mut tables = TableSection::new();
+        tables.table(TableType {
+            element_type: RefType::FUNCREF,
+            table64: false,
+            minimum: size,
+            maximum: Some(size),
+            shared: false,
+        });
+        if !self.slots.is_empty() {
+            let slots = std::mem::take(&mut self.slots);
+            self.elements.active(
+                None,
+                &ConstExpr::i32_const(self.table_base as i32),
+                Elements::Functions(slots.into()),
+            );
+        }
         let mut module = wasm_encoder::Module::new();
         module
             .section(&self.types)
             .section(&self.imports)
             .section(&self.functions)
-            .section(&self.tables)
+            .section(&tables)
             .section(&self.memories)
             .section(&self.globals)
             .section(&self.exports)

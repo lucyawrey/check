@@ -3,16 +3,22 @@ use std::collections::HashMap;
 use check_core::diag::Severity;
 use check_core::modules::MemFiles;
 use check_core::{Outcome, Report, check_source, lower::lower, run_source};
-use check_wasm::{MemoryOutputPipe, RUNTIME, compile, execute, run_program};
+use check_wasm::{MemoryInputPipe, MemoryOutputPipe, RUNTIME, compile, execute, run_program};
 
 fn output(pipe: &MemoryOutputPipe) -> String {
     String::from_utf8(pipe.contents().to_vec()).unwrap()
 }
 
-fn run_wasm(src: &str) -> (Report, String) {
+fn run_wasm(src: &str, input: &str) -> (Report, String) {
     let files = MemFiles(HashMap::from([("test.check".to_string(), src.to_string())]));
     let stdout = MemoryOutputPipe::new(1 << 20);
-    let report = run_program("test.check", &files, false, stdout.clone());
+    let report = run_program(
+        "test.check",
+        &files,
+        false,
+        MemoryInputPipe::new(input.to_string()),
+        stdout.clone(),
+    );
     if let Outcome::CheckFailed = report.outcome {
         let errors: String = (report.diagnostics.iter())
             .map(|d| d.render(&report.sources, false))
@@ -23,9 +29,13 @@ fn run_wasm(src: &str) -> (Report, String) {
 }
 
 fn same(src: &str) {
+    same_with_input(src, "");
+}
+
+fn same_with_input(src: &str, input: &str) {
     let mut interpreted = Vec::new();
-    let report = run_source("test.check", src, &mut std::io::empty(), &mut interpreted);
-    let (wasm, wasm_output) = run_wasm(src);
+    let report = run_source("test.check", src, &mut input.as_bytes(), &mut interpreted);
+    let (wasm, wasm_output) = run_wasm(src, input);
     assert_eq!(
         wasm_output,
         String::from_utf8(interpreted).unwrap(),
@@ -123,7 +133,12 @@ fn stays_bounded(src: &str) {
     assert_eq!(errors.count(), 0, "{src} has errors");
     let program = lower(&checked.program, &checked.library, &checked.info).unwrap();
     let stdout = MemoryOutputPipe::new(1 << 10);
-    let run = execute(&compile(&program, RUNTIME).unwrap(), stdout.clone()).unwrap();
+    let run = execute(
+        &compile(&program, RUNTIME).unwrap(),
+        std::io::empty(),
+        stdout.clone(),
+    )
+    .unwrap();
     assert_eq!(output(&stdout), String::from_utf8(interpreted).unwrap());
     assert!(run.pages < 40, "memory grew to {} pages", run.pages);
 }
@@ -156,23 +171,6 @@ fn memory_stays_bounded_while_comparing_strings() {
     stays_bounded(
         "var n = 0\nfor i in 0..200000 {\n  if \"k{i}\" == \"k5\" or \"a{i}\" < \"b\" { n += 1 }\n}\nprint(n)",
     );
-}
-
-#[test]
-fn dyn_and_optional_chaining_are_unsupported_for_now() {
-    for src in [
-        "print(Json.parse(\"1\"))",
-        "let n: Int? = Some(1)\nprint(n?.toFloat())",
-    ] {
-        let files = MemFiles(HashMap::from([("test.check".to_string(), src.to_string())]));
-        let report = run_program("test.check", &files, false, MemoryOutputPipe::new(1 << 20));
-        let codes: Vec<String> = report
-            .diagnostics
-            .iter()
-            .map(|d| d.code.to_string())
-            .collect();
-        assert_eq!(codes, ["wasm_unsupported"], "{src}");
-    }
 }
 
 #[test]
@@ -511,5 +509,330 @@ fn memory_stays_bounded_while_lending_globals_by_ref() {
     stays_bounded(
         "var xs = [\"a\"]\nfunc f(ref a: String[]) { a[0] = \"b {a.length()}\" }\nfunc g(ref a: String[]) { }\n\
          for i in 0..100000 {\n  f(xs)\n  g(xs)\n}\nprint(xs)",
+    );
+}
+
+#[test]
+fn input_reads_lines_from_stdin_until_none() {
+    let src = "print(input(\"name? \"))\nprint(input())\nprint(input())\nprint(input())";
+    same_with_input(src, "Ana\r\n\nlast");
+}
+
+#[test]
+fn string_and_number_methods_match_the_interpreter() {
+    same(
+        "let s = \"  Hello World  \"\nprint(s.upper())\nprint(s.trim().lower())\nprint(s.isBlank())\n\
+         print(\"\".isEmpty())\nprint(s.contains(\"lo W\"))\nprint(\"a,b,,c\".split(\",\"))\nprint(s.split())\n\
+         print(\"aaa\".replace(\"a\", \"b\", 2))\nprint(\"aaa\".replace(\"a\", \"b\", -1))\nprint(\"aaa\".replace(\"a\", \"b\"))\n\
+         print(Int.parse(\" 42 \"))\nprint(Int.parse(\"x\"))\nprint(Float.parse(\"2.5\"))\n\
+         print(2.5.round())\nprint(-2.5.floor())\nprint(2.1.ceil())\nprint(-2.7.truncate())\nprint(3.toFloat())",
+    );
+    same("let big = 1e300\nprint(big.round())");
+}
+
+#[test]
+fn memory_stays_bounded_with_shared_objects_and_boxes() {
+    stays_bounded(
+        "shared class Counter(var n: Int, var label: String)\nclass Holder(c: Counter, shared hits: Int)\n\
+         func bump(shared total: Int) { total += 1 }\nvar keep = Counter(0, \"\")\n\
+         for i in 0..100000 {\n  let c = Counter(i, \"c{i}\")\n  let h = Holder(c, hits = 0)\n  shared s = i\n  bump(s)\n\
+           let b = Shared([\"b{i}\"])\n  b.push(\"more\")\n  h.c.n += 1\n  keep = c\n}\nprint(keep.n)",
+    );
+}
+
+#[test]
+fn enums_match_and_try_behave_the_same() {
+    same(
+        "enum Tree {\n  Leaf\n  Node(Tree, String, Tree)\n}\nenum Pick { One(name: String), Two(Int, Int) }\n\
+         func count(t: Tree) -> Int {\n  match t {\n    Leaf => 0\n    Node(l, _, r) => count(l) + 1 + count(r)\n  }\n}\n\
+         let t = Tree.Node(Tree.Node(Tree.Leaf, \"a\", Tree.Leaf), \"b\", Tree.Leaf)\nprint(t)\nprint(count(t))\n\
+         print(Pick.One(\"x\"))\nprint(Pick.Two(1, 2) == Pick.Two(1, 2))\nprint(Pick.Two(1, 2) == Pick.Two(2, 1))\n\
+         func parse(s: String) -> Result<Int, String> {\n  match Int.parse(s) { Some(n) => Ok(n), None => Err(\"bad {s}\") }\n}\n\
+         func sum(a: String, b: String) -> Result<Int, String> { Ok(try parse(a) + try parse(b)) }\n\
+         func half(s: String) -> Int? { let n = try Int.parse(s)\n  n div 2 }\n\
+         print(sum(\"1\", \"2\"))\nprint(sum(\"1\", \"x\"))\nprint(half(\"8\"))\nprint(half(\"x\"))\nprint(parse(\"x\") ?? 7)\n\
+         for words in [[], [\"a\"], [\"a\", \"b\", \"c\"]] {\n  let said = match words {\n    [] => \"none\"\n    [w] => \"one {w}\"\n    [first, ...rest] => \"{first} then {rest}\"\n  }\n  print(said)\n}\n\
+         for n in [0, 3, 12] {\n  print(match n { 0 => \"zero\", 1..10 => \"small\", _ => \"big\" })\n}\n\
+         if Int.parse(\"4\") is Some(k) and k > 2 { print(k) }",
+    );
+    same(
+        "func parse(s: String) -> Result<Int, String> { Err(\"bad {s}\") }\nparse(\"x\").orPanic(\"needed\")",
+    );
+    same(
+        "func parse(s: String) -> Result<Int, String> { Err(\"bad {s}\") }\nprint(\"before\")\nlet n = try parse(\"x\")\nprint(n)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_enums_and_results() {
+    stays_bounded(
+        "enum Tree {\n  Leaf\n  Node(Tree, String, Tree)\n}\n\
+         func parse(s: String) -> Result<Int, String> {\n  match Int.parse(s) { Some(n) => Ok(n), None => Err(\"bad {s}\") }\n}\n\
+         var total = 0\nfor i in 0..50000 {\n  let t = Tree.Node(Tree.Leaf, \"n{i}\", Tree.Node(Tree.Leaf, \"m\", Tree.Leaf))\n\
+           match t {\n    Node(_, name, Node(_, _, _)) => total += name.split().length()\n    _ => total += 0\n  }\n\
+           total += parse(\"{i}\") ?? 0\n  total += parse(\"x{i}\") ?? 0\n\
+           match [\"a{i}\", \"b\", \"c\"] {\n    [first, ...rest] => total += rest.length()\n    _ => total += 0\n  }\n}\nprint(total)",
+    );
+}
+
+#[test]
+fn lambdas_and_function_values_behave_the_same() {
+    same(
+        "func apply(f: func(Int) -> Int, x: Int) -> Int { f(x) }\nfunc double(n: Int) -> Int { n * 2 }\n\
+         var n = 1\nlet k = func() => n\nn = 2\nprint(k())\nlet label = \"x\"\n\
+         let show = func(v: Int) -> String { \"{label}={v + n}\" }\nprint(show(1))\nprint(apply(double, 4))\n\
+         print(apply(func(v) => v - n, 4))\nprint(show)\nprint([1, 2, 3].map(func(v) => v * 10))\n\
+         print([1, 2, 3, 4].filter(func(v) => v mod 2 == 0))\nprint([1, 2, 3].find(func(v) => v > 1))\n\
+         print([1, 2, 3].all(func(v) => v > 0))\nprint([\"a\", \"b\"].join(\", \"))\n\
+         for (i, w) in [\"p\", \"q\"].enumerate() { print(\"{i} {w}\") }\nlet (a, b) = (1, \"two\")\nprint(\"{a} {b}\")",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_lambdas() {
+    stays_bounded(
+        "var total = 0\nfor i in 0..50000 {\n  let label = \"n{i}\"\n  let f = func(x: Int) -> Int { x + label.split().length() }\n\
+           let g = f\n  total += g(1)\n  let words = [label, \"b\"].map(func(w) => \"{w}!\").filter(func(w) => w != \"b!\")\n\
+           total += words.length()\n  for (j, w) in words.enumerate() { total += j }\n}\nprint(total)",
+    );
+}
+
+#[test]
+fn interfaces_printable_and_comparable_behave_the_same() {
+    same(
+        "interface Named {\n  let name: String\n  func greet() -> String { \"hi {this.name}\" }\n}\n\
+         class Player: Named { let name: String }\nclass Pet(name: String, age: Int)\n\
+         implement Named for Pet { func greet() -> String { \"woof {this.name}\" } }\n\
+         implement Printable for Pet { func toString() -> String { \"Pet {this.name}\" } }\n\
+         implement Comparable for Pet { func compare(other: Pet) -> Ordering { this.age.compare(other.age) } }\n\
+         let all: Named[] = [Player(\"ana\"), Pet(\"rex\", 3)]\nfor n in all { print(\"{n.name}: {n.greet()}\") }\n\
+         let pets = [Pet(\"a\", 5), Pet(\"b\", 1), Pet(\"c\", 3)]\nprint(pets.sorted())\nprint(pets.min())\n\
+         print(pets.max())\nprint(Pet(\"x\", 1) < Pet(\"y\", 2))\nprint(Pet(\"x\", 1) >= Pet(\"y\", 2))\nprint(all)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_interfaces() {
+    stays_bounded(
+        "interface Named {\n  let name: String\n  func greet() -> String { \"hi {this.name}\" }\n}\n\
+         class Player: Named { let name: String }\nclass Pet(name: String, age: Int)\n\
+         implement Named for Pet {}\n\
+         implement Comparable for Pet { func compare(other: Pet) -> Ordering { this.age.compare(other.age) } }\n\
+         var total = 0\nfor i in 0..20000 {\n  let all: Named[] = [Player(\"p{i}\"), Pet(\"q{i}\", i)]\n\
+           for n in all { total += n.greet().split().length() }\n  let pets = [Pet(\"a\", i mod 7), Pet(\"b\", 3)].sorted()\n\
+           for p in pets { total += p.age }\n  if Pet(\"x\", i) < Pet(\"y\", 5) { total += 1 }\n}\nprint(total)",
+    );
+}
+
+#[test]
+fn maps_and_sets_behave_the_same() {
+    same(
+        "var ages = [\"ana\" = 31, \"bo\" = 27]\nprint(ages[\"cy\"])\nages[\"ana\"] = 32\nlet bo = \"bo\"\n\
+         if ages.contains(bo) { ages[bo] += 1 }\nprint(ages.remove(\"ana\"))\nprint(ages.remove(\"zz\"))\nages[\"ana\"] = 1\n\
+         print(ages.keys())\nprint(ages.values())\nprint(\"{ages.length()} {ages.isEmpty()}\")\nlet copy = ages\n\
+         ages[\"cy\"] = 40\nprint(copy)\nprint(ages)\nfor (name, age) in ages { print(\"{name} {age}\") }\n\
+         var tags = Set([\"red\", \"blue\", \"red\"])\ntags.add(\"green\")\ntags.add(\"red\")\nprint(tags)\n\
+         print(tags.remove(\"blue\"))\nprint(tags.remove(\"blue\"))\nprint(\"{tags.contains(\"red\")} {tags.length()}\")\n\
+         enum Dir { Up, Down }\nclass P(x: Int, d: Dir?)\nvar points = [P(1, None) = [1], P(2, Some(Dir.Up)) = [2]]\n\
+         points[P(2, Some(Dir.Up))].push(3)\nprint(points)\nprint(Set([(1, \"x\"), (1, \"x\"), (2, \"y\")]))\n\
+         let none: Map<String, Int> = [=]\nprint(none)\nprint(Set([0]) == Set([0]))",
+    );
+}
+
+#[test]
+fn map_equality_ignores_order_and_follows_float_rules() {
+    same(
+        "let nan = 0.0 / 0.0\nlet m = [\"a\" = nan]\nprint(m == m)\nprint(m == [\"a\" = nan])\n\
+         print([\"z\" = -0.0] == [\"z\" = 0.0])\nprint([\"a\" = 1, \"b\" = 2] == [\"b\" = 2, \"a\" = 1])\n\
+         print([\"a\" = 1] == [\"a\" = 1, \"b\" = 2])\nprint(Set([1, 2]) == Set([2, 1]))\nprint(Set([1]) == Set([2]))",
+    );
+}
+
+#[test]
+fn a_missing_key_panics_the_same() {
+    same(
+        "var m = [\"a\" = [1]]\nlet k = \"a\"\nif m.contains(k) {\n  m.remove(\"a\")\n  print(m[\"a\"])\n}\nm[\"b\"].push(2)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_maps_and_sets() {
+    stays_bounded(
+        "var total = 0\nfor i in 0..20000 {\n  var m = [\"k{i}\" = [i], \"b\" = [1]]\n  let copy = m\n  m[\"b\"].push(2)\n\
+           m[\"c\"] = [3]\n  m[\"k{i}\"] = [4]\n  total += m.keys().length() + copy.values().length()\n  m.remove(\"b\")\n\
+           var s = Set([\"x{i}\", \"y\"])\n  s.add(\"y\")\n  s.remove(\"x{i}\")\n  if s.contains(\"y\") { total += 1 }\n\
+           for (k, v) in m { total += v.length() }\n  if m == copy { total += 1 }\n}\nprint(total)",
+    );
+}
+
+#[test]
+fn consts_behave_the_same() {
+    same(
+        "class Game {\n  const max = 10\n  const half = max div 2\n  const names = [\"a\", \"b\"]\n}\n\
+         enum E {\n  A\n  const first = Game.max + 1\n}\nprint(\"{Game.half} {E.first} {Game.names}\")",
+    );
+    same("enum E {\n  A\n  const big = 9223372036854775807 + 1\n}\nprint(\"start\")");
+}
+
+#[test]
+fn json_data_and_dyn_behave_the_same() {
+    same(
+        "let d = Json.parse(r\"\"\"{\"n\": 1, \"x\": 1.5, \"items\": [1, null, \"a\", true], \"n\": 2, \"user\": {\"name\": \"Ana\"}}\"\"\").orPanic()\n\
+         print(d)\nprint(d.items?[2])\nprint(d.user?.name)\nprint(d.nobody?.name)\nprint(d.hasKey(\"x\"))\n\
+         print(Json.parse(r\"\"\"{\"a\": }\"\"\"))\nprint(Json.parse(\"null\"))\n\
+         print(Data.parse(\"kind = Kind.Game(maxPlayers = 8)\\nmixed = [1, \\\"a\\\", None]\"))\n\
+         enum Shape { Circle(radius: Float), Square }\nclass Item(name: String, size: (Int, Int), shape: Shape = Shape.Square, tag: String? = None)\n\
+         let item: Dyn = Item(\"a\", (1, 2), shape = Shape.Circle(2.0))\nprint(item)\nlet xs: Int?[] = [1, None]\n\
+         let l: Dyn = xs\nprint(l)\nlet first: Dyn? = xs[0]\nprint(first)\nlet m: Dyn = [\"k\" = Set([1])]\nprint(m)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_dyn() {
+    stays_bounded(
+        "var total = 0\nfor i in 0..5000 {\n  let d = Json.parse(\"[1, null, \\\"x{i}\\\"]\").orPanic()\n\
+           if d[2] != None { total += 1 }\n  let o = Data.parse(\"a = [1, None]\\nb = \\\"x{i}\\\"\").orPanic()\n\
+           if o.a?[0] != None { total += 1 }\n  let back: Dyn = [\"k\" = [i], \"j\" = [i]]\n\
+           if back.k != None { total += 1 }\n  let e = Data.parse(\"x = T(1)\")\n}\nprint(total)",
+    );
+}
+
+#[test]
+fn as_behaves_the_same() {
+    same(
+        "enum Shape {\n  Square\n  Circle(radius: Float)\n}\nclass Item(name: String, size: (Int, Int), shape: Shape = Shape.Square)\n\
+         class User {\n  let name: String\n  let age: Int = 0\n  let items: Item[] = []\n  var greeting = \"\"\n\
+           init { this.greeting = \"Hi {this.name}\" }\n}\n\
+         let d = Data.parse(\"user = (name = \\\"Ana\\\", items = [(name = \\\"a\\\", size = [1, 2], shape = Circle(radius = 2)), (name = \\\"b\\\", size = [3, 4], shape = Square)])\\nbad = (name = \\\"b\\\", items = [(name = \\\"c\\\", size = [1])])\").orPanic()\n\
+         print(d.user as? User)\nprint(d.bad as? User)\nprint(d.user?.name as String ?? \"anon\")\nprint(d.nobody as Int)\n\
+         print(d.user?.items?[0]?.shape as Shape)\nprint(d.user as Map<String, Dyn>)\nprint(d.user?.items as Set<String>)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_as() {
+    stays_bounded(
+        "class Item(name: String, size: (Int, Int), tags: Set<String> = Set([]))\nvar total = 0\nfor i in 0..3000 {\n\
+           let d = Data.parse(\"items = [(name = \\\"a{i}\\\", size = [1, 2]), (name = \\\"b\\\", size = [1])]\").orPanic()\n\
+           if d.items?[0] as Item != None { total += 1 }\n  if d.items as? Item[] == d.items as? Item[] { total += 1 }\n\
+           let m = d as Map<String, Dyn>\n}\nprint(total)",
+    );
+}
+
+#[test]
+fn ranges_as_values_and_maybe_conversions_behave_the_same() {
+    same(
+        "print(0..=3)\nlet r = 2..5\nprint(\"{r} {r == 2..5} {r == 2..=5}\")\nvar n = 0\n\
+         for i in 9223372036854775806..=9223372036854775807 { n += 1 }\nprint(n)\nlet q = 1..=3\nfor i in q { print(i) }\n\
+         let a: Int? = 5\nlet f: Float? = a\nprint(f)\nlet words: String[]? = Some([\"a\"])\nprint(words?.length())\n\
+         var m = [=]\nprint(m)\nfunc size(m: Map<String, List<Int>>) -> Int? { try m[\"a\"].length() }\nprint(size([=]))",
+    );
+}
+
+#[test]
+fn spreads_rest_parameters_and_copies_behave_the_same() {
+    same(
+        "class Point(x: Int, y: Int = 0)\nclass Polygon(name: String, ...points: List<Point>)\n\
+         func sum(first: Int, ...more: List<Int>) -> Int { first + more.length() }\n\
+         print(sum(...(1, 2, 3)))\nprint(sum(4))\nprint(Point(...(y = 2, x = 1)))\n\
+         let tri = Polygon(\"tri\", (0, 0), (1, 0), (0, 1))\n\
+         print(match tri { Polygon(_, first, ...rest) => \"{first.x} {rest.length()}\", Polygon(name) => name })\n\
+         let p = (x = 1, y = 2)\nprint((...p, y = 5))",
+    );
+}
+
+#[test]
+fn ref_bindings_and_for_ref_behave_the_same() {
+    same(
+        "class Pos(var x: Int, var y: Int)\nclass Row(var cells: Int[])\nvar rows = [Row([0, 0]), Row([1])]\n\
+         func fill(i: Int) -> Int {\n  var total = 0\n  for ref row in rows {\n    ref cell = row.cells[0]\n    cell += i\n\
+         \x20   if cell > 3 { return cell }\n    total += cell\n    if total > 100 { break }\n  }\n  total\n}\n\
+         print(fill(1))\nprint(fill(5))\nprint(rows)\nvar ps = [Pos(0, 0)]\nfor ref p in ps {\n  p.x = 2\n  continue\n}\nprint(ps)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_refs() {
+    stays_bounded(
+        "class Row(var cells: List<String>)\nvar rows = [Row([\"a\"]), Row([\"b\"])]\nfor i in 0..3000 {\n\
+         \x20 for ref row in rows {\n    ref cell = row.cells[0]\n    cell = \"c{i}\"\n    if i mod 2 == 0 { break }\n  }\n}\nprint(rows)",
+    );
+}
+
+#[test]
+fn built_in_types_behave_the_same_as_interface_values() {
+    same(
+        "interface Shape {\n  func area() -> Float\n  func describe() -> String { \"area {this.area()}\" }\n}\n\
+         class Square(side: Float)\nimplement Shape for Square { func area() -> Float { this.side * this.side } }\n\
+         implement Shape for Int { func area() -> Float { this.toFloat() } }\n\
+         implement Shape for List<T> { func area() -> Float { this.length().toFloat() } }\n\
+         let shapes: Shape[] = [3, Square(2.0), [1, 2]]\nfor s in shapes { print(s.describe()) }\n\
+         let xs = [4, 5]\nlet more: Shape[] = xs\nprint(more.length())\nlet one: Shape? = 6\nprint(one?.area())\nlet t: Shape = 7\nprint(t)",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_with_boxed_interface_values() {
+    stays_bounded(
+        "interface Shape {\n  func area() -> Float\n}\nimplement Shape for String { func area() -> Float { 1.0 } }\n\
+         var total = 0.0\nfor i in 0..3000 {\n  let names = [\"a{i}\", \"b\"]\n  let shapes: Shape[] = names\n  for s in shapes { total += s.area() }\n}\nprint(total)",
+    );
+}
+
+#[test]
+fn loops_with_values_and_try_on_void_functions_behave_the_same() {
+    same(
+        "let words = [\"a\", \"bee\", \"c\"]\nvar i = 0\nlet found = loop {\n  let w = words[i] ?? \"\"\n  if w == \"bee\" { break w }\n  i += 1\n}\n\
+         let first = for w in words { if w != \"bee\" { break w } }\nlet none = for w in words { if w == \"z\" { break w } }\n\
+         var n = 0\nlet big = while n < 10 {\n  n += 1\n  if n * n > 20 { break n }\n}\nprint(\"{found} {first} {none} {big}\")\n\
+         func greet() {\n  let name = try input(\"name: \")\n  print(\"hi {name}\")\n}\ntry greet()\nprint(\"done\")",
+    );
+}
+
+#[test]
+fn review_fixes_behave_the_same() {
+    same(
+        "interface Shape: Printable {\n  func area() -> Float\n}\n\
+         implement Shape for Int {\n  func area() -> Float { 3.0 }\n  func toString() -> String { \"I!\" }\n}\n\
+         interface Named {\n  func name() -> String\n}\nimplement Named for String { func name() -> String { this } }\n\
+         implement Named for ParseError { func name() -> String { \"at {this.line}\" } }\n\
+         class G {\n  const s: Shape = 3\n}\nclass P(x: Float)\n\
+         func t(s: String) -> String {\n  print(s)\n  s\n}\n\
+         print(5)\nprint([5])\nprint(\"{5}\")\nlet n: Named = \"x\"\nprint(n)\nprint(\"{n}\")\nprint([n])\nprint(G.s.area())\n\
+         let p = P(0.0 / 0.0)\nprint(p == p)\nprint([p] == [p])\n\
+         print(t(\"hello\").replace(new = t(\"y\"), old = t(\"l\")))\n\
+         match Json.parse(\"[\") {\n  Ok(d) => print(d)\n  Err(e) {\n    let i: Named = e\n    print(i.name())\n  }\n}\n\
+         shared class Box(var items: List<Int>)\nlet b = Box([1, 2])\nfunc f(ref xs: List<Int>) {\n  print(b.items)\n  xs.push(3)\n}\n\
+         func run() {\n  let local = b\n  f(local.items)\n  print(b.items)\n}\nrun()",
+    );
+}
+
+#[test]
+fn or_patterns_with_names_for_ref_values_and_external_function_values_behave_the_same() {
+    same(
+        "enum E { A(n: Int), B(n: Int), C }\nfor e in [E.A(1), E.B(2), E.C] {\n  match e {\n    A(n) | B(n) => print(n)\n    C => print(\"c\")\n  }\n}\n\
+         var xs = [1, 2, 3]\nlet found = for ref x in xs {\n  x *= 10\n  if x == 20 { break x }\n}\nprint(\"{found} {xs}\")\n\
+         let ask = input\nprint(ask(\"> \"))\nlet stop = panic\nfunc go() {\n  stop(\"x\")\n}\ngo()",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_when_try_or_break_leaves_an_expression() {
+    stays_bounded(
+        "func parse(s: String) -> Int? { Int.parse(s) }\nfunc f(s: String) -> String? {\n  let a = \"pre{s}\" + \"{try parse(s)}\"\n  Some(a)\n}\nfunc g(xs: String[]) -> Int? {\n  var total = 0\n  for x in xs {\n    let label = \"l{x}\"\n    total += try parse(x)\n  }\n  Some(total)\n}\nfunc h(s: String) -> String? {\n  let parts = [\"a{s}\", \"{try parse(s)}\"]\n  Some(parts[0])\n}\nclass P(name: String, n: Int)\nfunc k(s: String) -> P? {\n  Some(P(\"n{s}\", try parse(s)))\n}\nfunc w(s: String) -> String {\n  var out = \"\"\n  while true {\n    let tmp = \"t{s}\"\n    out = out + tmp + (if s == \"x\" { break } else { \"y\" })\n  }\n  out\n}\nfor i in 0..100000 {\n  let a = f(\"zz\")\n  let b = g([\"1\", \"q\", \"3\"])\n  let c = h(\"nope\")\n  let d = k(\"bad\")\n  let e = w(\"x\")\n}\nprint(\"ok\")\n",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_when_try_leaves_a_function_value_call_or_an_index() {
+    stays_bounded(
+        "func parse(s: String) -> Int? { Int.parse(s) }\nfunc two(a: String, b: Int) -> String { a }\nfunc f(s: String) -> String? {\n  let g = two\n  let a = g(\"pre{s}\", try parse(s))\n  Some(a)\n}\nfunc h(s: String) -> String? {\n  let a = [\"pre{s}\", \"x\"][try parse(s)]\n  a\n}\nfor i in 0..100000 {\n  let a = f(\"zz\")\n  let b = h(\"zz\")\n}\nprint(\"ok\")\n",
+    );
+}
+
+#[test]
+fn memory_stays_bounded_when_decoding_fails_partway() {
+    stays_bounded(
+        "enum Shape {\n  Square\n  Circle(radius: Float)\n}\nclass Item(name: String, size: Int, shape: Shape = Shape.Square)\nfor i in 0..40000 {\n  let d = Json.parse(\"\\{\\\"a\\\": 1, \\\"b\\\": \\\"x\\\", \\\"c\\\": [1, \\\"y\\\"]}\").orPanic()\n  let a = d as? Map<String, Int>\n  let b = d as? (a: Int, b: Int)\n  let c = d.c as? Int[]\n  let e = d.c as? (Int, Int)\n  let f = d.c as? Set<Int>\n  let g = Json.parse(\"\\{\\\"name\\\": \\\"n\\\", \\\"size\\\": \\\"big\\\"}\").orPanic() as? Item\n  let h = Json.parse(\"\\{\\\"type\\\": \\\"Circle\\\", \\\"radius\\\": \\\"r\\\"}\").orPanic() as? Shape\n}\nprint(\"ok\")\n",
     );
 }

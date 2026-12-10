@@ -8,6 +8,10 @@ fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let runtime = manifest.join("../check-runtime");
     println!("cargo::rerun-if-changed={}", runtime.display());
+    println!(
+        "cargo::rerun-if-changed={}",
+        manifest.join("../check-syntax").display()
+    );
     let target_dir = PathBuf::from(env::var("OUT_DIR").unwrap()).join("runtime");
     let output = Command::new(env::var("CARGO").unwrap())
         .args([

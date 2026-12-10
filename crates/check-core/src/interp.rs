@@ -2017,7 +2017,7 @@ impl Interpreter<'_> {
         }
         let mut values = Vec::with_capacity(params.len());
         for (i, p) in params.iter().enumerate() {
-            let v = if p.is_rest {
+            let v = if p.is_rest && (!rest.is_empty() || p.default.is_none()) {
                 Value::List(Rc::new(std::mem::take(&mut rest)))
             } else {
                 match slots[i].take() {
@@ -2254,6 +2254,12 @@ pub fn panic_code(p: check_runtime::Panic) -> Code {
         check_runtime::Panic::IndexOutOfRange => Code::index_out_of_range,
         check_runtime::Panic::OrPanicOnNone => Code::or_panic_on_none,
         check_runtime::Panic::PanicCalled => Code::panic_called,
+        check_runtime::Panic::RoundOutOfRange => Code::round_out_of_range,
+        check_runtime::Panic::OrPanicOnErr => Code::or_panic_on_err,
+        check_runtime::Panic::MissingKey => Code::missing_key,
+        check_runtime::Panic::ConstCycle => Code::const_cycle,
+        check_runtime::Panic::ForRefElementGone => Code::for_ref_element_gone,
+        check_runtime::Panic::RefChangedElsewhere => Code::ref_changed_elsewhere,
     }
 }
 

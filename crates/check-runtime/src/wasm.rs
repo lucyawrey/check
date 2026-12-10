@@ -1,7 +1,12 @@
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 use std::ptr::{copy, copy_nonoverlapping};
+use std::sync::Mutex;
 
 use crate::Panic;
+
+mod dynamic;
+mod index;
+mod methods;
 
 const HEADER: usize = 8;
 
@@ -13,7 +18,7 @@ unsafe extern "C" {
 #[link(wasm_import_module = "check")]
 unsafe extern "C" {
     #[link_name = "panic"]
-    fn host_panic(code: u32, at: u32, reason: Str);
+    fn host_panic(code: u32, at: u32, reason: Str, calls: *const u32, count: u32);
 }
 
 #[repr(transparent)]
@@ -72,6 +77,7 @@ pub extern "C" fn check_retain(s: Str) -> Str {
 
 const BLOCK_ALIGN: usize = 8;
 const LIST_HEADER: usize = 16;
+const BOX_SIZE: u32 = 16;
 
 fn block_layout(size: usize) -> Layout {
     Layout::from_size_align(size, BLOCK_ALIGN).expect("block size")
@@ -140,6 +146,7 @@ fn list_size(stride: u32, cap: usize) -> usize {
 pub extern "C" fn check_list_new(stride: u32, len: u32) -> *mut u8 {
     let list = List(check_alloc(list_size(stride, len as usize) as u32));
     list.set(len as usize, len as usize);
+    unsafe { *list.field(12) = 0 };
     list.0
 }
 
@@ -187,6 +194,21 @@ pub extern "C" fn check_list_open(list: *mut u8, stride: u32, at: u32) -> *mut u
     };
     list.set(len + 1, list.cap());
     list.0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_list_slice(list: *mut u8, stride: u32, start: u32, end: u32) -> *mut u8 {
+    let old = List(list);
+    let len = (end - start) as usize;
+    let slice = List(check_list_new(stride, len as u32));
+    unsafe {
+        copy_nonoverlapping(
+            old.item(stride, start as usize),
+            slice.item(stride, 0),
+            len * stride as usize,
+        );
+    }
+    slice.0
 }
 
 #[unsafe(no_mangle)]
@@ -259,15 +281,17 @@ pub extern "C" fn check_float_pow(a: f64, b: f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn check_print(s: Str) {
-    let newline = b'\n';
-    let iovs = [
-        [s.bytes().as_ptr() as u32, s.len() as u32],
-        [&newline as *const u8 as u32, 1],
-    ];
-    for iov in &iovs {
-        let mut written = 0;
-        unsafe { fd_write(1, iov, 1, &mut written) };
+    write_out(s.bytes());
+    write_out(b"\n");
+}
+
+fn write_out(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
     }
+    let iov = [bytes.as_ptr() as u32, bytes.len() as u32];
+    let mut written = 0;
+    unsafe { fd_write(1, &iov, 1, &mut written) };
 }
 
 fn stop(p: Panic, at: u32) -> ! {
@@ -276,7 +300,14 @@ fn stop(p: Panic, at: u32) -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn check_panic(code: u32, at: u32, reason: Str) -> ! {
-    unsafe { host_panic(code, at, reason) };
+    let calls = CALLS.lock().expect("one thread");
+    unsafe { host_panic(code, at, reason, calls.as_ptr(), calls.len() as u32) };
+    core::arch::wasm32::unreachable()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_stop(at: u32, reason: Str) -> ! {
+    unsafe { host_panic(crate::STOP, at, reason, std::ptr::null(), 0) };
     core::arch::wasm32::unreachable()
 }
 
@@ -308,4 +339,54 @@ int_ops! {
     check_int_pow => crate::pow,
     check_int_shl => crate::shl,
     check_int_shr => crate::shr,
+}
+
+static PRINTING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static CALLS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_call_enter(at: u32) {
+    CALLS.lock().expect("one thread").push(at);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_call_leave() {
+    CALLS.lock().expect("one thread").pop();
+}
+static COMPARING: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_printing(p: *const u8) -> bool {
+    let mut printing = PRINTING.lock().expect("one thread");
+    let seen = printing.contains(&(p as usize));
+    if !seen {
+        printing.push(p as usize);
+    }
+    seen
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_printed() {
+    PRINTING.lock().expect("one thread").pop();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_comparing(a: *const u8, b: *const u8) -> bool {
+    let mut comparing = COMPARING.lock().expect("one thread");
+    let pair = (a as usize, b as usize);
+    let seen = comparing.contains(&pair);
+    if !seen {
+        comparing.push(pair);
+    }
+    seen
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_compared() {
+    COMPARING.lock().expect("one thread").pop();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_same(a: *const u8, b: *const u8) -> bool {
+    a == b
 }

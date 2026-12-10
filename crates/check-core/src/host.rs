@@ -165,9 +165,8 @@ fn to_int(v: &Value, round: fn(f64) -> f64, span: Span) -> Result<Value, Flow> {
     let Value::Float(f) = v else {
         return Ok(Value::Void);
     };
-    let r = round(*f);
-    if !r.is_finite() || r < i64::MIN as f64 || r >= i64::MAX as f64 {
-        return panic(Code::round_out_of_range, span);
+    match check_runtime::round_to_int(round(*f)) {
+        Ok(n) => Ok(Value::Int(n)),
+        Err(_) => panic(Code::round_out_of_range, span),
     }
-    Ok(Value::Int(r as i64))
 }

@@ -6,5 +6,10 @@ edition = "2024"
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[dependencies]
+check-syntax = { path = "../check-syntax" }
+indexmap = "2.14.2"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+
 [features]
 exports = []

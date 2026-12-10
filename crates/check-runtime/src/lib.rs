@@ -1,5 +1,8 @@
+pub mod dynamic;
 #[cfg(feature = "exports")]
 mod wasm;
+
+pub const STOP: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panic {
@@ -10,10 +13,16 @@ pub enum Panic {
     IndexOutOfRange,
     OrPanicOnNone,
     PanicCalled,
+    RoundOutOfRange,
+    OrPanicOnErr,
+    MissingKey,
+    ConstCycle,
+    ForRefElementGone,
+    RefChangedElsewhere,
 }
 
 impl Panic {
-    pub const ALL: [Panic; 7] = [
+    pub const ALL: [Panic; 13] = [
         Panic::IntegerOverflow,
         Panic::DivisionByZero,
         Panic::NegativeExponent,
@@ -21,6 +30,12 @@ impl Panic {
         Panic::IndexOutOfRange,
         Panic::OrPanicOnNone,
         Panic::PanicCalled,
+        Panic::RoundOutOfRange,
+        Panic::OrPanicOnErr,
+        Panic::MissingKey,
+        Panic::ConstCycle,
+        Panic::ForRefElementGone,
+        Panic::RefChangedElsewhere,
     ];
 }
 
@@ -103,6 +118,13 @@ pub fn shl(a: i64, b: i64) -> Result<i64, Panic> {
 
 pub fn shr(a: i64, b: i64) -> Result<i64, Panic> {
     Ok(a >> shift(b)?)
+}
+
+pub fn round_to_int(f: f64) -> Result<i64, Panic> {
+    if !f.is_finite() || f < i64::MIN as f64 || f >= i64::MAX as f64 {
+        return Err(Panic::RoundOutOfRange);
+    }
+    Ok(f as i64)
 }
 
 pub fn float_text(f: f64) -> String {

@@ -52,6 +52,7 @@
 - `try_error_mismatch` `try` on a `Result` whose error type differs from the function's
 - `assign_to_let` assigning to a `let`
 - `assign_to_captured` assigning to or changing a variable from outside a lambda inside it, top-level `var`s included, since a lambda keeps a copy of what it captures
+- `no_value_to_bind` a `let` or `var` whose value returns nothing (`let v = print("hi")`)
 - `overlapping_ref` a `ref` argument that overlaps another argument of the same call (`swap(a, a)`)
 - `ref_default` a `ref` parameter with a default (a `ref` rest parameter doesn't parse)
 - `ref_func_as_value` a function with `ref` or `shared` parameters used as a value, which would drop the write-back or the sharing

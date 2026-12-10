@@ -2,23 +2,29 @@ use check_core::diag::Sources;
 use check_core::diag::{Code, Severity, Span};
 use check_core::interp::{Panic, panic_code};
 use check_core::lower::lower;
-use check_core::{Checked, Files, Outcome, Report, check_program, panic_text};
+use check_core::{Checked, Files, Outcome, Report, check_program, panic_text, stop_text};
 use wasmtime::{Caller, Engine, Linker, Store, Trap};
 use wasmtime_wasi::WasiCtxBuilder;
-use wasmtime_wasi::cli::StdoutStream;
+use wasmtime_wasi::cli::{StdinStream, StdoutStream};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 
 use crate::{RUNTIME, compile};
 
-pub use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
+pub use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
+
+pub enum Ended {
+    Finished,
+    Panicked(Code, Option<usize>, Option<String>, Vec<usize>),
+    Stopped(usize, Option<String>),
+}
 
 pub struct Executed {
-    pub panic: Option<(Code, Option<usize>, Option<String>)>,
+    pub ended: Ended,
     pub pages: u64,
 }
 
 #[derive(Debug)]
-struct HostPanic(u32, u32, Option<String>);
+struct HostPanic(u32, u32, Option<String>, Vec<usize>);
 
 impl std::fmt::Display for HostPanic {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -38,9 +44,24 @@ fn read_string(caller: &mut Caller<'_, WasiP1Ctx>, at: u32) -> Option<String> {
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
+fn read_calls(caller: &mut Caller<'_, WasiP1Ctx>, at: u32, count: u32) -> Vec<usize> {
+    let Some(memory) = caller.get_export("memory").and_then(|m| m.into_memory()) else {
+        return Vec::new();
+    };
+    let data = memory.data(&caller);
+    let words = (0..count as usize).map(|i| at as usize + 4 * i);
+    let calls =
+        words.filter_map(|w| Some(u32::from_le_bytes(data.get(w..w + 4)?.try_into().ok()?)));
+    calls.map(|c| c as usize).rev().collect()
+}
+
 impl std::error::Error for HostPanic {}
 
-pub fn execute(wasm: &[u8], stdout: impl StdoutStream + 'static) -> wasmtime::Result<Executed> {
+pub fn execute(
+    wasm: &[u8],
+    stdin: impl StdinStream + 'static,
+    stdout: impl StdoutStream + 'static,
+) -> wasmtime::Result<Executed> {
     let engine = Engine::default();
     let module = wasmtime::Module::new(&engine, wasm)?;
     let mut linker: Linker<WasiP1Ctx> = Linker::new(&engine);
@@ -51,25 +72,35 @@ pub fn execute(wasm: &[u8], stdout: impl StdoutStream + 'static) -> wasmtime::Re
         |mut caller: Caller<'_, WasiP1Ctx>,
          code: u32,
          at: u32,
-         reason: u32|
+         reason: u32,
+         calls: u32,
+         count: u32|
          -> wasmtime::Result<()> {
             let reason = read_string(&mut caller, reason);
-            Err(wasmtime::Error::new(HostPanic(code, at, reason)))
+            let calls = read_calls(&mut caller, calls, count);
+            Err(wasmtime::Error::new(HostPanic(code, at, reason, calls)))
         },
     )?;
-    let ctx = WasiCtxBuilder::new().stdout(stdout).build_p1();
+    let ctx = WasiCtxBuilder::new().stdin(stdin).stdout(stdout).build_p1();
     let mut store = Store::new(&engine, ctx);
     let instance = linker.instantiate(&mut store, &module)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
-    let panic = match start.call(&mut store, ()) {
-        Ok(()) => None,
+    let ended = match start.call(&mut store, ()) {
+        Ok(()) => Ended::Finished,
         Err(e) => match e.downcast_ref::<HostPanic>() {
-            Some(HostPanic(code, at, reason)) => {
+            Some(HostPanic(check_runtime::STOP, at, reason, _)) => {
+                Ended::Stopped(*at as usize, reason.clone())
+            }
+            Some(HostPanic(code, at, reason, calls)) => {
                 let p = check_runtime::Panic::ALL[*code as usize];
-                Some((panic_code(p), Some(*at as usize), reason.clone()))
+                let (at, calls) = match (*at, calls.split_first()) {
+                    (0, Some((call, rest))) => (*call, rest.to_vec()),
+                    (at, _) => (at as usize, calls.clone()),
+                };
+                Ended::Panicked(panic_code(p), Some(at), reason.clone(), calls)
             }
             None if e.downcast_ref::<Trap>() == Some(&Trap::StackOverflow) => {
-                Some((Code::stack_overflow, None, None))
+                Ended::Panicked(Code::stack_overflow, None, None, Vec::new())
             }
             None => return Err(e),
         },
@@ -78,7 +109,7 @@ pub fn execute(wasm: &[u8], stdout: impl StdoutStream + 'static) -> wasmtime::Re
         .get_memory(&mut store, "memory")
         .expect("the runtime exports its memory");
     Ok(Executed {
-        panic,
+        ended,
         pages: memory.size(&store),
     })
 }
@@ -87,6 +118,7 @@ pub fn run_program(
     entry: &str,
     files: &dyn Files,
     allow_private: bool,
+    stdin: impl StdinStream + 'static,
     stdout: impl StdoutStream + 'static,
 ) -> Report {
     let Checked {
@@ -107,22 +139,25 @@ pub fn run_program(
             }
         }
     };
-    let (outcome, panic_text) = match compiled.map(|wasm| execute(&wasm, stdout)) {
+    let (outcome, panic_text) = match compiled.map(|wasm| execute(&wasm, stdin, stdout)) {
         None => (Outcome::CheckFailed, None),
-        Some(Ok(Executed { panic: None, .. })) => (Outcome::Finished, None),
-        Some(Ok(Executed {
-            panic: Some((code, at, reason)),
-            ..
-        })) => (
-            Outcome::Panicked(code),
-            Some(text(code, at, reason, &sources)),
-        ),
+        Some(Ok(Executed { ended, .. })) => match ended {
+            Ended::Finished => (Outcome::Finished, None),
+            Ended::Panicked(code, at, reason, calls) => (
+                Outcome::Panicked(code),
+                Some(text(code, at, reason, calls, &sources)),
+            ),
+            Ended::Stopped(at, err) => (
+                Outcome::Stopped,
+                Some(stop_text(Span::new(at, at), err, &sources)),
+            ),
+        },
         Some(Err(e)) => {
             let code = Code::internal_error;
             let reason = Some(format!("{e:#}"));
             (
                 Outcome::Panicked(code),
-                Some(text(code, None, reason, &sources)),
+                Some(text(code, None, reason, Vec::new(), &sources)),
             )
         }
     };
@@ -134,7 +169,13 @@ pub fn run_program(
     }
 }
 
-fn text(code: Code, at: Option<usize>, reason: Option<String>, sources: &Sources) -> String {
+fn text(
+    code: Code,
+    at: Option<usize>,
+    reason: Option<String>,
+    calls: Vec<usize>,
+    sources: &Sources,
+) -> String {
     match at {
         Some(at) => {
             let span = Span::new(at, at);
@@ -142,7 +183,7 @@ fn text(code: Code, at: Option<usize>, reason: Option<String>, sources: &Sources
                 code,
                 span,
                 reason,
-                stack: Vec::new(),
+                stack: calls.into_iter().map(|c| Span::new(c, c)).collect(),
             };
             panic_text(&p, sources)
         }
