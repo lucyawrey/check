@@ -20,7 +20,7 @@ pub enum Panic {
     ForRefElementGone,
     RefChangedElsewhere,
     EmptyRandomRange,
-    NegativeDigits,
+    DigitsOutOfRange,
 }
 
 impl Panic {
@@ -39,7 +39,7 @@ impl Panic {
         Panic::ForRefElementGone,
         Panic::RefChangedElsewhere,
         Panic::EmptyRandomRange,
-        Panic::NegativeDigits,
+        Panic::DigitsOutOfRange,
     ];
 }
 
@@ -151,7 +151,7 @@ pub fn float_text(f: f64) -> String {
 }
 
 pub fn fixed(f: f64, digits: i64) -> Result<String, Panic> {
-    let digits = usize::try_from(digits).map_err(|_| Panic::NegativeDigits)?;
+    let digits = u16::try_from(digits).map_err(|_| Panic::DigitsOutOfRange)? as usize;
     if !f.is_finite() {
         return Ok(float_text(f));
     }
@@ -192,7 +192,7 @@ pub fn slice(s: &str, start: i64, end: i64, inclusive: bool) -> &str {
         end
     };
     let byte_at = |n: i64| {
-        let n = usize::try_from(n).unwrap_or(0);
+        let n = usize::try_from(n.max(0)).unwrap_or(usize::MAX);
         s.char_indices().nth(n).map_or(s.len(), |(byte, _)| byte)
     };
     let (start, end) = (byte_at(start), byte_at(end));

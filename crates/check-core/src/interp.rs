@@ -2286,7 +2286,7 @@ pub fn panic_code(p: check_runtime::Panic) -> Code {
         check_runtime::Panic::ForRefElementGone => Code::for_ref_element_gone,
         check_runtime::Panic::RefChangedElsewhere => Code::ref_changed_elsewhere,
         check_runtime::Panic::EmptyRandomRange => Code::empty_random_range,
-        check_runtime::Panic::NegativeDigits => Code::negative_digits,
+        check_runtime::Panic::DigitsOutOfRange => Code::digits_out_of_range,
     }
 }
 

@@ -4143,6 +4143,10 @@ fn a_char_prints_bare_alone_and_quoted_inside_values() {
     prints("'a'", "a");
     prints("['a', '\\'', '\\n', 'é']", "['a', '\\'', '\\n', 'é']");
     prints("Some('z')", "Some('z')");
+    assert_eq!(
+        output("class Sep {\n  const comma = ','\n}\nprint(Sep.comma)"),
+        ","
+    );
     assert_eq!(output("let c = '😀'\nprint(\"got {c}\")"), "got 😀");
 }
 
@@ -4186,6 +4190,8 @@ fn slicing_a_string_clamps_to_its_length() {
     prints("\"abc\"[1..10]", "bc");
     prints("\"abc\"[5..9]", "");
     prints("\"aé😀b\"[1..3]", "é😀");
+    prints("\"abc\"[1..4294967296]", "bc");
+    assert_eq!(output("let start = 5000000000\nprint(\"abc\"[start..2] == \"\")"), "true");
 }
 
 #[test]
@@ -4227,7 +4233,9 @@ fn fixed_rounds_the_exact_value_of_the_float() {
     prints("2.5.fixed(0)", "2");
     prints("1.0.fixed(3)", "1.000");
     prints("(0.0 / 0.0).fixed(2)", "NaN");
-    panics_with("print(1.5.fixed(-1))", "negative_digits");
+    panics_with("print(1.5.fixed(-1))", "digits_out_of_range");
+    panics_with("print(1.0.fixed(70000))", "digits_out_of_range");
+    prints("(-0.0).abs()", "0.0");
 }
 
 #[test]

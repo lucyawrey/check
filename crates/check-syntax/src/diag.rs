@@ -204,7 +204,7 @@ codes! {
     compound_on_missing_index,
     ref_changed_elsewhere,
     empty_random_range,
-    negative_digits,
+    digits_out_of_range,
     ref_global_written,
     record_beside_class,
     fields_only_body,

@@ -1093,7 +1093,7 @@ impl Checker<'_> {
 
     fn non_constant<'e>(&self, e: &'e Expr, owner: &str) -> Option<&'e Expr> {
         match &e.kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => None,
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) => None,
             ExprKind::Str(segs) => segs.iter().find_map(|s| match s {
                 StrSeg::Expr(x) => self.non_constant(x, owner),
                 StrSeg::Text(_) => None,
@@ -2080,6 +2080,7 @@ impl Checker<'_> {
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
+            | ExprKind::Char(_)
             | ExprKind::Str(_)
             | ExprKind::Name(_)
             | ExprKind::This

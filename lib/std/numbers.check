@@ -25,7 +25,7 @@ implement Float {
   external func sqrt() -> Float
 
   func abs() -> Float {
-    if this < 0.0 { -this } else { this }
+    if this < 0.0 or (this == 0.0 and 1.0 / this < 0.0) { -this } else { this }
   }
 
   func clamp(low: Float, high: Float) -> Float {
