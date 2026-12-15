@@ -249,6 +249,26 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// Pushes a copy of list `l`'s items from the start to the end that `bounds` pushes, and releases `l`.
+    fn slice(&mut self, l: u32, ty: &Ty, bounds: impl FnOnce(&mut Self)) {
+        let elem = elem(ty).clone();
+        self.f().local_get(l).i32_const(stride(&elem) as i32);
+        bounds(self);
+        self.call_rt("check_list_slice");
+        let copy = self.set_temp(ty);
+        if is_ptr(&elem) {
+            self.each_item(copy, |g, i| {
+                g.item_addr(copy, i, &elem);
+                g.load(&elem, LIST_HEADER);
+                g.call_rt("check_retain");
+                g.f().drop();
+            });
+        }
+        self.release_local(l, ty);
+        self.f().local_get(copy);
+        self.free.extend([l, copy]);
+    }
+
     fn set_temp(&mut self, ty: &Ty) -> u32 {
         let t = self.temp(slot(ty));
         self.f().local_set(t);
@@ -1864,29 +1884,30 @@ impl<'p> Gen<'p> {
                 }
             }
             ExprKind::Slice(list, before, after) => {
-                let elem = elem(&list.ty).clone();
                 self.expr(list)?;
                 let l = self.set_temp(&list.ty);
-                let s = stride(&elem) as i32;
-                let mut f = self.f();
-                f.local_get(l).i32_const(s).i32_const(*before as i32);
-                f.local_get(l)
-                    .i32_load(word(4))
-                    .i32_const(*after as i32)
-                    .i32_sub();
-                self.call_rt("check_list_slice");
-                let copy = self.set_temp(&list.ty);
-                if is_ptr(&elem) {
-                    self.each_item(copy, |g, i| {
-                        g.item_addr(copy, i, &elem);
-                        g.load(&elem, LIST_HEADER);
-                        g.call_rt("check_retain");
-                        g.f().drop();
-                    });
-                }
-                self.release_local(l, &list.ty);
-                self.f().local_get(copy);
-                self.free.extend([l, copy]);
+                self.slice(l, &list.ty, |g| {
+                    let mut f = g.f();
+                    f.i32_const(*before as i32);
+                    f.local_get(l)
+                        .i32_load(word(4))
+                        .i32_const(*after as i32)
+                        .i32_sub();
+                });
+            }
+            ExprKind::SliceRange(list, range) => {
+                self.expr(list)?;
+                let l = self.set_temp(&list.ty);
+                self.expr(range)?;
+                let r = self.set_temp(&range.ty);
+                self.slice(l, &list.ty, |g| {
+                    for bound in ["check_range_clamp_start", "check_range_clamp_end"] {
+                        g.f().local_get(r).local_get(l).i32_load(word(4));
+                        g.call_rt(bound);
+                    }
+                });
+                self.release_local(r, &range.ty);
+                self.free.push(r);
             }
             ExprKind::Unreachable => {
                 self.f().unreachable();

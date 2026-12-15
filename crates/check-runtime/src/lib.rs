@@ -185,6 +185,18 @@ pub fn index_of(s: &str, part: &str) -> Option<i64> {
     s.find(part).map(|byte| char_count(&s[..byte]))
 }
 
+/// The positions `start..end` (or `..=end`) clamped to `0..=len`, with the end never before the start.
+pub fn clamp(start: i64, end: i64, inclusive: bool, len: usize) -> (usize, usize) {
+    let end = if inclusive {
+        end.saturating_add(1)
+    } else {
+        end
+    };
+    let at = |n: i64| usize::try_from(n.max(0)).unwrap_or(usize::MAX).min(len);
+    let start = at(start);
+    (start, at(end).max(start))
+}
+
 pub fn slice(s: &str, start: i64, end: i64, inclusive: bool) -> &str {
     let end = if inclusive {
         end.saturating_add(1)

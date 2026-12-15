@@ -4383,6 +4383,9 @@ impl Checker<'_> {
             _ => Ty::Int,
         };
         let it = self.expr(index, Some(&key));
+        if matches!(lt, Ty::List(_)) && self.subst.shallow(&it) == Ty::Range {
+            return lt;
+        }
         self.expect(index, &it, &key);
         let elem = match lt {
             Ty::List(e) => *e,

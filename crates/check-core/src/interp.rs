@@ -1550,6 +1550,10 @@ impl Interpreter<'_> {
                 if let Value::Str(text) = &l {
                     return Ok(string_index(text, i));
                 }
+                if let (Value::List(items), Value::Range(start, end, inclusive)) = (&l, &i) {
+                    let (a, b) = check_runtime::clamp(*start, *end, *inclusive, items.len());
+                    return Ok(Value::List(Rc::new(items[a..b].to_vec())));
+                }
                 let is_map = matches!(l, Value::Map(_));
                 let found = match (l, i) {
                     (Value::List(items), Value::Int(i)) => {

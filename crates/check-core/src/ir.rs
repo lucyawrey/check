@@ -150,6 +150,8 @@ pub enum ExprKind {
     Declare(LocalId),
     Seq(Vec<Expr>),
     Slice(Box<Expr>, usize, usize),
+    /// A list sliced by a `Range` value, clamped to the list.
+    SliceRange(Box<Expr>, Box<Expr>),
     Unreachable,
     Lambda {
         func: FuncId,
@@ -213,6 +215,7 @@ impl Expr {
             | ExprKind::OrPanic(a, b)
             | ExprKind::Same(a, b)
             | ExprKind::Index(a, b)
+            | ExprKind::SliceRange(a, b)
             | ExprKind::Contains(a, b)
             | ExprKind::While(a, b) => a.may_exit() || b.may_exit(),
             ExprKind::If(a, b, c) => {

@@ -52,6 +52,18 @@ pub(super) fn range_parts(range: *const u8) -> (i64, i64, bool) {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn check_range_clamp_start(range: *const u8, len: u32) -> u32 {
+    let (start, end, inclusive) = range_parts(range);
+    crate::clamp(start, end, inclusive, len as usize).0 as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_range_clamp_end(range: *const u8, len: u32) -> u32 {
+    let (start, end, inclusive) = range_parts(range);
+    crate::clamp(start, end, inclusive, len as usize).1 as u32
+}
+
 fn unboxed_int(p: *const u8) -> Option<i64> {
     (!p.is_null()).then(|| unsafe { *(p.add(HEADER) as *const i64) })
 }

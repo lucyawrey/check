@@ -1583,7 +1583,11 @@ impl<'a> Lowerer<'a> {
                 {
                     return unsupported(e.span);
                 }
-                ExprKind::Index(Box::new(base), Box::new(self.expr(index)?))
+                let index = self.expr(index)?;
+                if index.ty == Ty::Range {
+                    return Ok(ExprKind::SliceRange(Box::new(base), Box::new(index)));
+                }
+                ExprKind::Index(Box::new(base), Box::new(index))
             }
             Ast::SharedOf(x) => self.cell_of(x)?.kind,
             Ast::Unary(ast::UnOp::Try, x) if self.info.plain_tries.contains(&e.id) => {
