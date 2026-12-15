@@ -61,11 +61,11 @@ implement List<T> {
   }
 
   func count(test: func(T) -> Bool) -> Int {
-    var n = 0
+    var hits = 0
     for item in this {
-      if test(item) { n += 1 }
+      if test(item) { hits += 1 }
     }
-    n
+    hits
   }
 
   func fold<U>(start: U, combine: func(U, T) -> U) -> U {
@@ -125,6 +125,10 @@ implement List<T> {
     out
   }
 
+  func sortedBy<K: Comparable>(key: func(T) -> K) -> List<T> {
+    sortedWith(this, func(a, b) => key(a).compare(key(b)) is Less)
+  }
+
   func reversed() -> List<T> {
     var rest = this
     var out: List<T> = []
@@ -158,25 +162,7 @@ implement List<T: Eq> {
 
 implement List<T: Comparable> {
   func sorted() -> List<T> {
-    var runs: List<List<T>> = this.map(func(item) => [item])
-    while runs.length() > 1 {
-      var next: List<List<T>> = []
-      var i = 0
-      loop {
-        match runs[i] {
-          Some(left) {
-            match runs[i + 1] {
-              Some(right) => next.push(merged(left, right))
-              None => next.push(left)
-            }
-            i += 2
-          }
-          None => break
-        }
-      }
-      runs = next
-    }
-    runs.first() ?? []
+    sortedWith(this, func(a, b) => a.compare(b) is Less)
   }
 
   func min() -> T? {
@@ -202,7 +188,29 @@ implement List<T: Comparable> {
   }
 }
 
-private func merged<T: Comparable>(left: List<T>, right: List<T>) -> List<T> {
+private func sortedWith<T>(items: List<T>, less: func(T, T) -> Bool) -> List<T> {
+  var runs: List<List<T>> = items.map(func(item) => [item])
+  while runs.length() > 1 {
+    var next: List<List<T>> = []
+    var i = 0
+    loop {
+      match runs[i] {
+        Some(left) {
+          match runs[i + 1] {
+            Some(right) => next.push(merged(left, right, less))
+            None => next.push(left)
+          }
+          i += 2
+        }
+        None => break
+      }
+    }
+    runs = next
+  }
+  runs.first() ?? []
+}
+
+private func merged<T>(left: List<T>, right: List<T>, less: func(T, T) -> Bool) -> List<T> {
   var out: List<T> = []
   var i = 0
   var j = 0
@@ -210,7 +218,7 @@ private func merged<T: Comparable>(left: List<T>, right: List<T>) -> List<T> {
     match left[i] {
       Some(l) {
         match right[j] {
-          Some(r) if r.compare(l) is Less {
+          Some(r) if less(r, l) {
             out.push(r)
             j += 1
           }
