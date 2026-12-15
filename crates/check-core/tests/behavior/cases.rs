@@ -3868,6 +3868,29 @@ fn a_list_sliced_by_a_range_clamps_to_the_list() {
 }
 
 #[test]
+fn an_open_range_runs_until_break_and_slices_to_the_end() {
+    let src = "for i in 5.. {\n  if i > 7 { break }\n  print(i)\n}\nprint([1, 2, 3][1..])\nprint(\"hello\"[3..])\nprint((2..).take(3))\nprint((2..).take(0))";
+    assert_eq!(output(src), "5\n6\n7\n[2, 3]\nlo\n[2, 3, 4]\n[]");
+}
+
+#[test]
+fn ranges_step_and_reverse_into_lists() {
+    for (call, expected) in [
+        ("(0..10).step(3)", "[0, 3, 6, 9]"),
+        ("(0..=9).step(3)", "[0, 3, 6, 9]"),
+        ("(0..3).reversed()", "[2, 1, 0]"),
+        ("(1..=3).reversed()", "[3, 2, 1]"),
+        ("(0..6).step(2).reversed()", "[4, 2, 0]"),
+    ] {
+        assert_eq!(output(&format!("print({call})")), expected, "{call}");
+    }
+    panics_with("print((0..3).step(0))", "step_not_positive");
+    panics_with("print((0..3).step(-1))", "step_not_positive");
+    panics_with("print((5..).reversed())", "open_range_without_end");
+    panics_with("print((5..).step(2))", "open_range_without_end");
+}
+
+#[test]
 fn sorting_keeps_equal_items_in_their_order() {
     let src = "class P(key: Int, tag: String)\nimplement Comparable for P {\n  func compare(other: P) -> Ordering { this.key.compare(other.key) }\n}\nlet ps = [P(2, \"a\"), P(1, \"b\"), P(2, \"c\"), P(1, \"d\")]\nprint(ps.sorted().map(func(p) => p.tag))\nprint(ps.min())";
     assert_eq!(

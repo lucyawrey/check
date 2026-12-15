@@ -272,3 +272,17 @@ implement List<String> {
     out
   }
 }
+
+implement Range {
+  external func step(by: Int) -> List<Int>
+  external func reversed() -> List<Int>
+
+  func take(n: Int) -> List<Int> {
+    var out: List<Int> = []
+    for i in this {
+      if out.length() >= n { break }
+      out.push(i)
+    }
+    out
+  }
+}

@@ -105,6 +105,19 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
             Err(p) => panic(crate::interp::panic_code(p), span),
         }
     }),
+    ("Range.step", |_, a, span| match (&a[0], &a[1]) {
+        (Value::Range(start, end, inclusive), Value::Int(by)) => ints(
+            check_runtime::range_step(*start, *end, *inclusive, *by),
+            span,
+        ),
+        _ => Ok(Value::Void),
+    }),
+    ("Range.reversed", |_, a, span| match a[0] {
+        Value::Range(start, end, inclusive) => {
+            ints(check_runtime::range_reversed(start, end, inclusive), span)
+        }
+        _ => Ok(Value::Void),
+    }),
     ("Int.compare", compare),
     ("Float.compare", compare),
     ("String.compare", compare),
@@ -250,5 +263,14 @@ fn to_int(v: &Value, round: fn(f64) -> f64, span: Span) -> Result<Value, Flow> {
     match check_runtime::round_to_int(round(*f)) {
         Ok(n) => Ok(Value::Int(n)),
         Err(_) => panic(Code::round_out_of_range, span),
+    }
+}
+
+fn ints(items: Result<Vec<i64>, check_runtime::Panic>, span: Span) -> Result<Value, Flow> {
+    match items {
+        Ok(items) => Ok(Value::List(Rc::new(
+            items.into_iter().map(Value::Int).collect(),
+        ))),
+        Err(p) => panic(crate::interp::panic_code(p), span),
     }
 }

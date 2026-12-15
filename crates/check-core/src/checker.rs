@@ -744,7 +744,7 @@ impl Checker<'_> {
         let own = self.type_params_of(&i.target);
         let arity = own.len();
         let known = BUILT_IN_TYPES.contains(&i.target.as_str())
-            || ["List", MAP, SET].contains(&i.target.as_str())
+            || ["List", "Range", MAP, SET].contains(&i.target.as_str())
             || (self.type_names.contains(&i.target) && !self.interfaces.contains_key(&i.target));
         if !known {
             self.error(Code::unknown_name, i.span);
@@ -788,6 +788,7 @@ impl Checker<'_> {
             "Float" => Ty::Float,
             "Bool" => Ty::Bool,
             "Char" => Ty::Char,
+            "Range" => Ty::Range,
             MAYBE => Ty::maybe(args.first().cloned().unwrap_or(Ty::Error)),
             "List" => Ty::list(args.first().cloned().unwrap_or(Ty::Error)),
             name => Ty::Named(name.to_string(), args.clone()),
@@ -1389,6 +1390,7 @@ impl Checker<'_> {
             Ty::Bool => "Bool".to_string(),
             Ty::Char => "Char".to_string(),
             Ty::Str => "String".to_string(),
+            Ty::Range => "Range".to_string(),
             Ty::List(_) => "List".to_string(),
             Ty::Maybe(_) => MAYBE.to_string(),
             Ty::Named(n, _) if !self.interfaces.contains_key(n) => n.clone(),
@@ -1529,6 +1531,7 @@ impl Checker<'_> {
                 "Bool" => Ty::Bool,
                 "Char" => Ty::Char,
                 "String" => Ty::Str,
+                "Range" => Ty::Range,
                 MAYBE => Ty::maybe(params[0].clone()),
                 "List" => Ty::list(params[0].clone()),
                 _ => Ty::Named(owner.clone(), params),

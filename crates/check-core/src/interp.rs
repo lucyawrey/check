@@ -2291,6 +2291,8 @@ pub fn panic_code(p: check_runtime::Panic) -> Code {
         check_runtime::Panic::RefChangedElsewhere => Code::ref_changed_elsewhere,
         check_runtime::Panic::EmptyRandomRange => Code::empty_random_range,
         check_runtime::Panic::DigitsOutOfRange => Code::digits_out_of_range,
+        check_runtime::Panic::StepNotPositive => Code::step_not_positive,
+        check_runtime::Panic::OpenRangeWithoutEnd => Code::open_range_without_end,
     }
 }
 

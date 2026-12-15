@@ -1,3 +1,4 @@
+use std::ops::RangeInclusive;
 pub mod dynamic;
 #[cfg(feature = "exports")]
 mod wasm;
@@ -21,10 +22,12 @@ pub enum Panic {
     RefChangedElsewhere,
     EmptyRandomRange,
     DigitsOutOfRange,
+    StepNotPositive,
+    OpenRangeWithoutEnd,
 }
 
 impl Panic {
-    pub const ALL: [Panic; 15] = [
+    pub const ALL: [Panic; 17] = [
         Panic::IntegerOverflow,
         Panic::DivisionByZero,
         Panic::NegativeExponent,
@@ -40,6 +43,8 @@ impl Panic {
         Panic::RefChangedElsewhere,
         Panic::EmptyRandomRange,
         Panic::DigitsOutOfRange,
+        Panic::StepNotPositive,
+        Panic::OpenRangeWithoutEnd,
     ];
 }
 
@@ -209,6 +214,31 @@ pub fn slice(s: &str, start: i64, end: i64, inclusive: bool) -> &str {
     };
     let (start, end) = (byte_at(start), byte_at(end));
     if start >= end { "" } else { &s[start..end] }
+}
+
+pub fn range_step(start: i64, end: i64, inclusive: bool, by: i64) -> Result<Vec<i64>, Panic> {
+    let items = range_items(start, end, inclusive)?;
+    let by = usize::try_from(by)
+        .ok()
+        .filter(|&by| by > 0)
+        .ok_or(Panic::StepNotPositive)?;
+    Ok(items.step_by(by).collect())
+}
+
+pub fn range_reversed(start: i64, end: i64, inclusive: bool) -> Result<Vec<i64>, Panic> {
+    Ok(range_items(start, end, inclusive)?.rev().collect())
+}
+
+fn range_items(start: i64, end: i64, inclusive: bool) -> Result<RangeInclusive<i64>, Panic> {
+    // The parser writes an open range `a..` as `a..=Int.max`.
+    if inclusive && end == i64::MAX {
+        return Err(Panic::OpenRangeWithoutEnd);
+    }
+    Ok(match (inclusive, end.checked_sub(1)) {
+        (true, _) => start..=end,
+        (false, Some(last)) => start..=last,
+        (false, None) => RangeInclusive::new(1, 0),
+    })
 }
 
 pub struct Random(u64);
