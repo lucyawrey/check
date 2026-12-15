@@ -60,6 +60,71 @@ implement List<T> {
     true
   }
 
+  func count(test: func(T) -> Bool) -> Int {
+    var n = 0
+    for item in this {
+      if test(item) { n += 1 }
+    }
+    n
+  }
+
+  func fold<U>(start: U, combine: func(U, T) -> U) -> U {
+    var out = start
+    for item in this {
+      out = combine(out, item)
+    }
+    out
+  }
+
+  func reduce(combine: func(T, T) -> T) -> T? {
+    var out: T? = None
+    for item in this {
+      out = match out {
+        Some(acc) => Some(combine(acc, item))
+        None => Some(item)
+      }
+    }
+    out
+  }
+
+  func take(n: Int) -> List<T> {
+    var out: List<T> = []
+    for item in this {
+      if out.length() >= n { break }
+      out.push(item)
+    }
+    out
+  }
+
+  func skip(n: Int) -> List<T> {
+    var out: List<T> = []
+    for (i, item) in this.enumerate() {
+      if i >= n { out.push(item) }
+    }
+    out
+  }
+
+  func zip<U>(other: List<U>) -> List<(T, U)> {
+    var out: List<(T, U)> = []
+    for (i, item) in this.enumerate() {
+      match other[i] {
+        Some(o) => out.push((item, o))
+        None => break
+      }
+    }
+    out
+  }
+
+  func flatMap<U>(transform: func(T) -> List<U>) -> List<U> {
+    var out: List<U> = []
+    for item in this {
+      for x in transform(item) {
+        out.push(x)
+      }
+    }
+    out
+  }
+
   func reversed() -> List<T> {
     var rest = this
     var out: List<T> = []
