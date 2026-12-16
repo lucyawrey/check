@@ -60,6 +60,75 @@ implement List<T> {
     true
   }
 
+  func count(test: func(T) -> Bool) -> Int {
+    var hits = 0
+    for item in this {
+      if test(item) { hits += 1 }
+    }
+    hits
+  }
+
+  func fold<U>(start: U, combine: func(U, T) -> U) -> U {
+    var out = start
+    for item in this {
+      out = combine(out, item)
+    }
+    out
+  }
+
+  func reduce(combine: func(T, T) -> T) -> T? {
+    var out: T? = None
+    for item in this {
+      out = match out {
+        Some(acc) => Some(combine(acc, item))
+        None => Some(item)
+      }
+    }
+    out
+  }
+
+  func take(n: Int) -> List<T> {
+    var out: List<T> = []
+    for item in this {
+      if out.length() >= n { break }
+      out.push(item)
+    }
+    out
+  }
+
+  func skip(n: Int) -> List<T> {
+    var out: List<T> = []
+    for (i, item) in this.enumerate() {
+      if i >= n { out.push(item) }
+    }
+    out
+  }
+
+  func zip<U>(other: List<U>) -> List<(T, U)> {
+    var out: List<(T, U)> = []
+    for (i, item) in this.enumerate() {
+      match other[i] {
+        Some(o) => out.push((item, o))
+        None => break
+      }
+    }
+    out
+  }
+
+  func flatMap<U>(transform: func(T) -> List<U>) -> List<U> {
+    var out: List<U> = []
+    for item in this {
+      for x in transform(item) {
+        out.push(x)
+      }
+    }
+    out
+  }
+
+  func sortedBy<K: Comparable>(key: func(T) -> K) -> List<T> {
+    sortedWith(this, func(a, b) => key(a).compare(key(b)) is Less)
+  }
+
   func reversed() -> List<T> {
     var rest = this
     var out: List<T> = []
@@ -93,25 +162,7 @@ implement List<T: Eq> {
 
 implement List<T: Comparable> {
   func sorted() -> List<T> {
-    var runs: List<List<T>> = this.map(func(item) => [item])
-    while runs.length() > 1 {
-      var next: List<List<T>> = []
-      var i = 0
-      loop {
-        match runs[i] {
-          Some(left) {
-            match runs[i + 1] {
-              Some(right) => next.push(merged(left, right))
-              None => next.push(left)
-            }
-            i += 2
-          }
-          None => break
-        }
-      }
-      runs = next
-    }
-    runs.first() ?? []
+    sortedWith(this, func(a, b) => a.compare(b) is Less)
   }
 
   func min() -> T? {
@@ -137,7 +188,29 @@ implement List<T: Comparable> {
   }
 }
 
-private func merged<T: Comparable>(left: List<T>, right: List<T>) -> List<T> {
+private func sortedWith<T>(items: List<T>, less: func(T, T) -> Bool) -> List<T> {
+  var runs: List<List<T>> = items.map(func(item) => [item])
+  while runs.length() > 1 {
+    var next: List<List<T>> = []
+    var i = 0
+    loop {
+      match runs[i] {
+        Some(left) {
+          match runs[i + 1] {
+            Some(right) => next.push(merged(left, right, less))
+            None => next.push(left)
+          }
+          i += 2
+        }
+        None => break
+      }
+    }
+    runs = next
+  }
+  runs.first() ?? []
+}
+
+private func merged<T>(left: List<T>, right: List<T>, less: func(T, T) -> Bool) -> List<T> {
   var out: List<T> = []
   var i = 0
   var j = 0
@@ -145,7 +218,7 @@ private func merged<T: Comparable>(left: List<T>, right: List<T>) -> List<T> {
     match left[i] {
       Some(l) {
         match right[j] {
-          Some(r) if r.compare(l) is Less {
+          Some(r) if less(r, l) {
             out.push(r)
             j += 1
           }
@@ -195,6 +268,20 @@ implement List<String> {
     for (i, item) in this.enumerate() {
       if i > 0 { out += separator }
       out += item
+    }
+    out
+  }
+}
+
+implement Range {
+  external func step(by: Int) -> List<Int>
+  external func reversed() -> List<Int>
+
+  func take(n: Int) -> List<Int> {
+    var out: List<Int> = []
+    for i in this {
+      if out.length() >= n { break }
+      out.push(i)
     }
     out
   }

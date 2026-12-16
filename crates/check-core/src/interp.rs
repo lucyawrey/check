@@ -1550,6 +1550,10 @@ impl Interpreter<'_> {
                 if let Value::Str(text) = &l {
                     return Ok(string_index(text, i));
                 }
+                if let (Value::List(items), Value::Range(start, end, inclusive)) = (&l, &i) {
+                    let (a, b) = check_runtime::clamp(*start, *end, *inclusive, items.len());
+                    return Ok(Value::List(Rc::new(items[a..b].to_vec())));
+                }
                 let is_map = matches!(l, Value::Map(_));
                 let found = match (l, i) {
                     (Value::List(items), Value::Int(i)) => {
@@ -2287,6 +2291,8 @@ pub fn panic_code(p: check_runtime::Panic) -> Code {
         check_runtime::Panic::RefChangedElsewhere => Code::ref_changed_elsewhere,
         check_runtime::Panic::EmptyRandomRange => Code::empty_random_range,
         check_runtime::Panic::DigitsOutOfRange => Code::digits_out_of_range,
+        check_runtime::Panic::StepNotPositive => Code::step_not_positive,
+        check_runtime::Panic::OpenRangeWithoutEnd => Code::open_range_without_end,
     }
 }
 

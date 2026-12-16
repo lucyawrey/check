@@ -3823,6 +3823,74 @@ fn lists_find_test_order_and_sum_their_items() {
 }
 
 #[test]
+fn lists_fold_count_take_skip_zip_and_flat_map() {
+    let xs = "let xs = [1, 2, 3, 4]\nlet e: List<Int> = []\n";
+    for (call, expected) in [
+        ("xs.count(func(x) => x > 2)", "2"),
+        ("xs.fold(0, func(a, x) => a + x)", "10"),
+        ("xs.fold(\"\", func(a, x) => a + x.toString())", "1234"),
+        ("xs.reduce(func(a, b) => a * b)", "Some(24)"),
+        ("e.reduce(func(a, b) => a + b)", "None"),
+        ("xs.take(2)", "[1, 2]"),
+        ("xs.take(-1)", "[]"),
+        ("xs.skip(3)", "[4]"),
+        ("xs.skip(9)", "[]"),
+        ("xs.zip([\"a\", \"b\"])", "[(1, \"a\"), (2, \"b\")]"),
+        ("xs.flatMap(func(x) => [x, x])", "[1, 1, 2, 2, 3, 3, 4, 4]"),
+    ] {
+        assert_eq!(output(&format!("{xs}print({call})")), expected, "{call}");
+    }
+}
+
+#[test]
+fn sorted_by_keeps_equal_keys_in_their_order() {
+    let src = "let ps = [(\"ana\", 31), (\"bo\", 25), (\"cy\", 31)]\nprint(ps.sortedBy(func(p) => p.1).map(func(p) => p.0))";
+    assert_eq!(output(src), "[\"bo\", \"ana\", \"cy\"]");
+}
+
+#[test]
+fn a_list_sliced_by_a_range_clamps_to_the_list() {
+    let xs = "let xs = [\"a\", \"b\", \"c\", \"d\"]\nlet one = 1\nlet r = 0..2\n";
+    for (slice, expected) in [
+        ("xs[1..3]", "[\"b\", \"c\"]"),
+        ("xs[1..=3]", "[\"b\", \"c\", \"d\"]"),
+        ("xs[2..10]", "[\"c\", \"d\"]"),
+        ("xs[-5..2]", "[\"a\", \"b\"]"),
+        ("xs[3..one]", "[]"),
+        ("xs[r]", "[\"a\", \"b\"]"),
+    ] {
+        assert_eq!(output(&format!("{xs}print({slice})")), expected, "{slice}");
+    }
+    assert_eq!(
+        output("var xs = [1, 2]\nlet ys = xs[0..1]\nxs.push(3)\nprint(ys)"),
+        "[1]"
+    );
+}
+
+#[test]
+fn an_open_range_runs_until_break_and_slices_to_the_end() {
+    let src = "for i in 5.. {\n  if i > 7 { break }\n  print(i)\n}\nprint([1, 2, 3][1..])\nprint(\"hello\"[3..])\nprint((2..).take(3))\nprint((2..).take(0))";
+    assert_eq!(output(src), "5\n6\n7\n[2, 3]\nlo\n[2, 3, 4]\n[]");
+}
+
+#[test]
+fn ranges_step_and_reverse_into_lists() {
+    for (call, expected) in [
+        ("(0..10).step(3)", "[0, 3, 6, 9]"),
+        ("(0..=9).step(3)", "[0, 3, 6, 9]"),
+        ("(0..3).reversed()", "[2, 1, 0]"),
+        ("(1..=3).reversed()", "[3, 2, 1]"),
+        ("(0..6).step(2).reversed()", "[4, 2, 0]"),
+    ] {
+        assert_eq!(output(&format!("print({call})")), expected, "{call}");
+    }
+    panics_with("print((0..3).step(0))", "step_not_positive");
+    panics_with("print((0..3).step(-1))", "step_not_positive");
+    panics_with("print((5..).reversed())", "open_range_without_end");
+    panics_with("print((5..).step(2))", "open_range_without_end");
+}
+
+#[test]
 fn sorting_keeps_equal_items_in_their_order() {
     let src = "class P(key: Int, tag: String)\nimplement Comparable for P {\n  func compare(other: P) -> Ordering { this.key.compare(other.key) }\n}\nlet ps = [P(2, \"a\"), P(1, \"b\"), P(2, \"c\"), P(1, \"d\")]\nprint(ps.sorted().map(func(p) => p.tag))\nprint(ps.min())";
     assert_eq!(

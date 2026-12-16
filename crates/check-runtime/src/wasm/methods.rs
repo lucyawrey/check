@@ -52,6 +52,38 @@ pub(super) fn range_parts(range: *const u8) -> (i64, i64, bool) {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn check_range_clamp_start(range: *const u8, len: u32) -> u32 {
+    let (start, end, inclusive) = range_parts(range);
+    crate::clamp(start, end, inclusive, len as usize).0 as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_range_clamp_end(range: *const u8, len: u32) -> u32 {
+    let (start, end, inclusive) = range_parts(range);
+    crate::clamp(start, end, inclusive, len as usize).1 as u32
+}
+
+fn ints(items: Vec<i64>) -> *mut u8 {
+    let list = check_list_new(8, items.len() as u32);
+    for (i, n) in items.into_iter().enumerate() {
+        unsafe { *(list.add(LIST_HEADER + 8 * i) as *mut i64) = n };
+    }
+    list
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_range_step(range: *const u8, by: i64, at: u32) -> *mut u8 {
+    let (start, end, inclusive) = range_parts(range);
+    ints(crate::range_step(start, end, inclusive, by).unwrap_or_else(|p| stop(p, at)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_range_reversed(range: *const u8, at: u32) -> *mut u8 {
+    let (start, end, inclusive) = range_parts(range);
+    ints(crate::range_reversed(start, end, inclusive).unwrap_or_else(|p| stop(p, at)))
+}
+
 fn unboxed_int(p: *const u8) -> Option<i64> {
     (!p.is_null()).then(|| unsafe { *(p.add(HEADER) as *const i64) })
 }

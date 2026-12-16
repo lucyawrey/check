@@ -1772,6 +1772,15 @@ impl<'a> Parser<'a> {
         } else {
             return Ok(lhs);
         };
+        let open = matches!(
+            self.peek(),
+            Tok::Newline | Tok::Eof | Tok::Sym(")" | "]" | "}" | "{" | "," | ";")
+        );
+        if op == BinOp::Range && open {
+            // An open range `a..` is `a..=Int.max`, so it needs nothing new at run time.
+            let end = self.expr_node(self.prev_span(), ExprKind::Int(i64::MAX));
+            return Ok(self.binary(BinOp::RangeIncl, lhs, end));
+        }
         let rhs = self.bitwise()?;
         Ok(self.binary(op, lhs, rhs))
     }
