@@ -6,4 +6,6 @@ mod run;
 pub use compile::compile;
 pub use module::{Module, RUNTIME};
 #[cfg(feature = "run")]
-pub use run::{Ended, Executed, MemoryInputPipe, MemoryOutputPipe, execute, run_program};
+pub use run::{
+    Ended, Executed, MemoryInputPipe, MemoryOutputPipe, execute, run_program, run_tests,
+};

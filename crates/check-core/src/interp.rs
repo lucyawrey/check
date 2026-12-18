@@ -4,11 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::rc::Rc;
 
+use crate::TEST_SEED;
 use crate::ast::*;
 use crate::checker::{DYN, EQ, Info, MAP, PRINTABLE, RESULT, Resolved, SET};
 use crate::diag::{Code, Span};
 use crate::dynamic;
-use crate::host::{self, Io};
+use crate::host::{self, Io, Runner};
 use indexmap::{IndexMap, IndexSet};
 
 use crate::types::{Shape, Show, Ty};
@@ -88,6 +89,10 @@ pub struct Interpreter<'a> {
     input: &'a mut dyn BufRead,
     output: &'a mut dyn Write,
     random: check_runtime::Random,
+    runner: Option<&'a mut Runner<'a>>,
+    run_error: Option<String>,
+    /// How many frames deep a failed `try` stops the run: 1 for top-level code, 2 for a test.
+    stop_depth: usize,
 }
 
 const MAX_DEPTH: usize = 10_000;
@@ -139,6 +144,38 @@ pub fn run(
         }
     }
     Ok(None)
+}
+
+/// Runs the test function `key` with no input, after building consts and data values; top-level
+/// statements don't run. `runner` runs the programs the test `run`s.
+pub fn run_test(
+    program: &[Stmt],
+    library: &[Stmt],
+    info: &Info,
+    key: &str,
+    output: &mut dyn Write,
+    runner: &mut Runner,
+) -> Result<Option<(Span, Option<String>)>, Panic> {
+    let mut input = std::io::empty();
+    let mut interp = match start(program, library, info, TEST_SEED, &mut input, output) {
+        Ok(interp) => interp,
+        Err(Flow::Stop(span, err)) => return Ok(Some((span, err))),
+        Err(Flow::Panic(p)) => return Err(p),
+        Err(_) => unreachable!("start returns only stops and panics"),
+    };
+    interp.budget = None;
+    interp.runner = Some(runner);
+    interp.stop_depth = 2;
+    let decl = interp.funcs[key].clone();
+    match interp.run_decl(&decl, Vec::new(), None, decl.span, &[]) {
+        Err(Flow::Panic(mut p)) => {
+            // Nothing called the test, so it has no call to show.
+            p.stack.pop();
+            Err(p)
+        }
+        Err(Flow::Stop(span, err)) => Ok(Some((span, err))),
+        _ => Ok(None),
+    }
 }
 
 /// The value of the data const whose value is node `id`.
@@ -195,6 +232,9 @@ fn start<'a>(
         input,
         output,
         random: check_runtime::Random::new(seed),
+        runner: None,
+        run_error: None,
+        stop_depth: 1,
     };
     // Data values are built in load order, after member consts.
     let mut data = Vec::new();
@@ -1361,12 +1401,12 @@ impl Interpreter<'_> {
         match value {
             Value::Some(v) => Ok((*v).clone()),
             Value::Variant(r) if &*r.name == "Ok" => Ok(r.fields[0].clone()),
-            Value::Variant(r) if self.frames.len() == 1 => {
+            Value::Variant(r) if self.frames.len() == self.stop_depth => {
                 let text = self.text(&r.fields[0], false, span)?;
                 Err(Flow::Stop(span, Some(text)))
             }
             v @ Value::Variant(_) => Err(Flow::Return(v)),
-            _ if self.frames.len() == 1 => Err(Flow::Stop(span, None)),
+            _ if self.frames.len() == self.stop_depth => Err(Flow::Stop(span, None)),
             _ => Err(Flow::Return(Value::None)),
         }
     }
@@ -1974,6 +2014,8 @@ impl Interpreter<'_> {
                 input: &mut *self.input,
                 output: &mut *self.output,
                 random: &mut self.random,
+                runner: self.runner.as_mut().map(|r| &mut **r as &mut Runner),
+                run_error: &mut self.run_error,
             };
             return Ok((f(&mut io, values, span)?, Vec::new()));
         };
@@ -2293,6 +2335,8 @@ pub fn panic_code(p: check_runtime::Panic) -> Code {
         check_runtime::Panic::DigitsOutOfRange => Code::digits_out_of_range,
         check_runtime::Panic::StepNotPositive => Code::step_not_positive,
         check_runtime::Panic::OpenRangeWithoutEnd => Code::open_range_without_end,
+        check_runtime::Panic::AssertFailed => Code::assert_failed,
+        check_runtime::Panic::ExpectFailed => Code::expect_failed,
     }
 }
 

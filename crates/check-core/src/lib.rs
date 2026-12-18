@@ -36,6 +36,141 @@ pub struct Report {
     pub sources: Sources,
 }
 
+impl Report {
+    /// The code the program stopped with, as `expected_error.txt` names it.
+    pub fn error_code(&self) -> Option<String> {
+        match self.outcome {
+            Outcome::Finished => None,
+            Outcome::Stopped => Some(Code::try_stopped.to_string()),
+            Outcome::CheckFailed => (self.diagnostics.iter())
+                .find(|d| d.severity == Severity::Error)
+                .map(|d| d.code.to_string()),
+            Outcome::Panicked(code) => Some(code.to_string()),
+        }
+    }
+}
+
+/// The seed every test starts with, so a test gives the same result each run.
+pub const TEST_SEED: u64 = 0;
+
+pub struct TestResult {
+    /// The test's file path and function name.
+    pub name: String,
+    /// What the test printed.
+    pub output: String,
+    /// Why the test failed: its panic or failed-`try` text. `None` when it passed.
+    pub failure: Option<String>,
+}
+
+pub struct TestReport {
+    pub tests: Vec<TestResult>,
+    /// The program's diagnostics; with an error, no test ran.
+    pub diagnostics: Vec<Diagnostic>,
+    pub sources: Sources,
+}
+
+/// A test function in a checked program.
+pub struct Test {
+    pub key: String,
+    /// The file it's in.
+    pub path: String,
+    /// Its file path and function name, as `check test` shows it.
+    pub name: String,
+}
+
+pub fn tests_in(program: &[ast::Stmt], sources: &Sources) -> Vec<Test> {
+    let test = |d: &ast::FuncDecl| {
+        let path = sources.locate(d.span.start).0.to_string();
+        let name = d.name.rsplit('.').next().unwrap_or(&d.name);
+        let name = name.split('@').next().unwrap_or(name);
+        Test {
+            key: d.name.clone(),
+            name: format!("{path} {name}"),
+            path,
+        }
+    };
+    (program.iter())
+        .filter_map(|s| match s {
+            ast::Stmt::Func(d) if d.is_test => Some(test(d)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What a test's `run(path, ...)` gives: `run` runs the program `path` names, relative to the
+/// test's file `from` unless it's absolute, and gives its report and what it printed.
+pub fn run_from(
+    from: &str,
+    path: &str,
+    files: &dyn Files,
+    run: impl FnOnce(&str) -> (Report, String),
+) -> (String, Option<String>) {
+    let dir = if path.starts_with('/') {
+        ""
+    } else {
+        modules::dir_of(from)
+    };
+    let path = modules::normalize(&format!("{dir}{path}"));
+    match modules::program_at(&path, files) {
+        Ok(entry) => {
+            let (report, output) = run(&entry);
+            let output = output.strip_suffix('\n').unwrap_or(&output).to_string();
+            (output, report.error_code())
+        }
+        Err(code) => (String::new(), Some(code.to_string())),
+    }
+}
+
+/// Runs the tests in `entry` and the user's own units it imports, each on its own.
+pub fn run_tests(entry: &str, files: &dyn Files) -> TestReport {
+    let Checked {
+        program,
+        library,
+        info,
+        diagnostics,
+        sources,
+    } = check_program(entry, files, true);
+    let mut report = TestReport {
+        tests: Vec::new(),
+        diagnostics,
+        sources,
+    };
+    if (report.diagnostics.iter()).any(|d| d.severity == Severity::Error) {
+        return report;
+    }
+    for test in tests_in(&program, &report.sources) {
+        let mut runner = |path: &str, input: &str| {
+            run_from(&test.path, path, files, |entry| {
+                let mut output = Vec::new();
+                let seed = Some(TEST_SEED);
+                let report =
+                    run_program(entry, files, true, seed, &mut input.as_bytes(), &mut output);
+                (report, String::from_utf8_lossy(&output).into_owned())
+            })
+        };
+        let mut output = Vec::new();
+        let ran = interp::run_test(
+            &program,
+            &library,
+            &info,
+            &test.key,
+            &mut output,
+            &mut runner,
+        );
+        let failure = match ran {
+            Ok(None) => None,
+            Ok(Some((span, err))) => Some(test_stop_text(span, err, &report.sources)),
+            Err(p) => Some(panic_text(&p, &report.sources)),
+        };
+        report.tests.push(TestResult {
+            name: test.name,
+            output: String::from_utf8_lossy(&output).into_owned(),
+            failure,
+        });
+    }
+    report
+}
+
 pub struct Checked {
     pub program: Vec<ast::Stmt>,
     pub library: Vec<ast::Stmt>,
@@ -178,12 +313,39 @@ pub fn fresh_seed() -> u64 {
 }
 
 pub fn stop_text(span: Span, err: Option<String>, sources: &Sources) -> String {
+    stopped(Code::try_stopped.message(), span, err, sources)
+}
+
+/// A test that ended on a failed `try`.
+pub fn test_stop_text(span: Span, err: Option<String>, sources: &Sources) -> String {
+    stopped(Text::test_stopped.get(), span, err, sources)
+}
+
+fn stopped(message: &str, span: Span, err: Option<String>, sources: &Sources) -> String {
     let (path, line, col, _) = sources.locate(span.start);
     let err = err.map(|e| format!(": {e}")).unwrap_or_default();
-    format!(
-        "{}{err} at {path}:{line}:{col}\n",
-        Code::try_stopped.message()
-    )
+    format!("{message}{err} at {path}:{line}:{col}\n")
+}
+
+/// A panic's first line, with its reason. A failed `expect`'s reason is the two values as
+/// code, each in a one-item list, on two lines; they're shown on two labelled lines.
+pub fn panic_line(code: Code, reason: Option<&str>) -> String {
+    let message = code.message();
+    let values = reason
+        .filter(|_| code == Code::expect_failed)
+        .and_then(|r| r.split_once('\n'));
+    if let Some((expected, actual)) = values {
+        let unlist = |v: &str| v[1..v.len() - 1].to_string();
+        return format!(
+            "panic[{code}]: {message}\n    {} {}\n    {} {}\n",
+            Text::label_expected.get(),
+            unlist(expected),
+            Text::label_actual.get(),
+            unlist(actual)
+        );
+    }
+    let reason = reason.map(|r| format!(": {r}")).unwrap_or_default();
+    format!("panic[{code}]: {message}{reason}\n")
 }
 
 pub fn panic_text(p: &interp::Panic, sources: &Sources) -> String {
@@ -193,16 +355,8 @@ pub fn panic_text(p: &interp::Panic, sources: &Sources) -> String {
     let at = spans.next().unwrap_or(&p.span);
     let stack: Vec<_> = spans.collect();
     let (path, line, col, _) = sources.locate(at.start);
-    let reason = p
-        .reason
-        .as_ref()
-        .map(|r| format!(": {r}"))
-        .unwrap_or_default();
-    let mut text = format!(
-        "panic[{}]: {}{reason}\n --> {path}:{line}:{col}\n",
-        p.code,
-        p.code.message()
-    );
+    let mut text = panic_line(p.code, p.reason.as_deref());
+    text.push_str(&format!(" --> {path}:{line}:{col}\n"));
     let shown = 10;
     for (i, call) in stack.iter().enumerate() {
         if stack.len() > shown * 2 && i >= shown && i < stack.len() - shown {

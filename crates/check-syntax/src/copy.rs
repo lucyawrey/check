@@ -39,6 +39,9 @@ texts! {
     tidy_too_many_passes,
     tidy_dry_run,
     calls_left_out,
+    label_expected,
+    label_actual,
+    test_stopped,
     con_value_unsupported,
 }
 

@@ -24,10 +24,12 @@ pub enum Panic {
     DigitsOutOfRange,
     StepNotPositive,
     OpenRangeWithoutEnd,
+    AssertFailed,
+    ExpectFailed,
 }
 
 impl Panic {
-    pub const ALL: [Panic; 17] = [
+    pub const ALL: [Panic; 19] = [
         Panic::IntegerOverflow,
         Panic::DivisionByZero,
         Panic::NegativeExponent,
@@ -45,6 +47,8 @@ impl Panic {
         Panic::DigitsOutOfRange,
         Panic::StepNotPositive,
         Panic::OpenRangeWithoutEnd,
+        Panic::AssertFailed,
+        Panic::ExpectFailed,
     ];
 }
 

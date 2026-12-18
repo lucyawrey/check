@@ -1,13 +1,17 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, BufReader, Cursor, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use check_core::copy::Text;
 use check_core::diag::{Code, Severity};
-use check_core::modules::entry_of;
-use check_core::{Files, Outcome, Report, check_program, run_program};
+use check_core::modules::{entry_of, is_entry_source, program_at};
+use check_core::{
+    Files, Outcome, Report, TEST_SEED, TestReport, check_program, run_program, run_tests,
+};
 
 mod lsp;
 
@@ -66,7 +70,7 @@ fn usage() -> ExitCode {
         ""
     };
     eprintln!(
-        "usage: check <path> | check run {wasm}[--seed <n>] <path> | check test {wasm}<folder> | check tidy <path> [--only style,error] [--dry-run] | check lsp"
+        "usage: check <path> | check run {wasm}[--seed <n>] <path> | check test {wasm}<file or folder> | check tidy <path> [--only style,error] [--dry-run] | check lsp"
     );
     ExitCode::from(2)
 }
@@ -297,23 +301,10 @@ fn check(path: &str) -> ExitCode {
 }
 
 fn test_file(dir: &Path) -> Result<PathBuf, String> {
-    if dir.join("package.con").exists() {
-        let dir = format!("{}/", dir.display());
-        return entry_of(&dir, &Disk)
-            .map(PathBuf::from)
-            .map_err(|code| code.message().to_string());
-    }
-    let checks: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "check"))
-        .collect();
-    match checks.as_slice() {
-        [one] => Ok(one.clone()),
-        _ if dir.join("main.check").exists() => Ok(dir.join("main.check")),
-        [] => Err("no .check file".to_string()),
-        _ => Err("several .check files and no main.check".to_string()),
-    }
+    let dir = format!("{}/", dir.display());
+    program_at(&dir, &Disk)
+        .map(PathBuf::from)
+        .map_err(|code| code.message().to_string())
 }
 
 fn strip_final_break(text: &str) -> &str {
@@ -324,8 +315,6 @@ enum Tested {
     Passed,
     Skipped(String),
 }
-
-const TEST_SEED: u64 = 0;
 
 fn run_test(dir: &Path, backend: Backend) -> Result<Tested, String> {
     let file = test_file(dir)?;
@@ -375,13 +364,7 @@ fn run_test(dir: &Path, backend: Backend) -> Result<Tested, String> {
         }
         (None, false) => {}
     }
-    let first_error = first_error.map(|d| d.code.to_string());
-    let error_code = match report.outcome {
-        Outcome::Finished => None,
-        Outcome::Stopped => Some("try_stopped".to_string()),
-        Outcome::CheckFailed => first_error,
-        Outcome::Panicked(code) => Some(code.to_string()),
-    };
+    let error_code = report.error_code();
     if let Ok(expected) = fs::read_to_string(dir.join("expected_error.txt")) {
         let expected = expected.trim();
         return match error_code {
@@ -432,43 +415,132 @@ fn diff(expected: &str, actual: &str) -> String {
     out
 }
 
+#[derive(Default)]
+struct Tally {
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    /// The test functions run so far, by file and name, so each runs once.
+    seen: HashSet<String>,
+}
+
+impl Tally {
+    fn summary(&self) -> ExitCode {
+        println!(
+            "{} passed, {} failed, {} skipped",
+            self.passed, self.failed, self.skipped
+        );
+        if self.failed == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
+    }
+
+    fn pass(&mut self, name: &str) {
+        self.passed += 1;
+        println!("ok    {name}");
+    }
+
+    fn fail(&mut self, name: &str, problems: &str) {
+        self.failed += 1;
+        println!("FAIL  {name}\n{problems}");
+    }
+
+    fn skip(&mut self, name: &str, note: &str) {
+        self.skipped += 1;
+        println!("skip  {name}\n{note}");
+    }
+
+    /// Runs the test functions in `entry` and what it imports.
+    fn functions(&mut self, entry: &str, files: Arc<dyn Files + Send + Sync>, backend: Backend) {
+        let report: TestReport = match backend {
+            Backend::Interpreter => run_tests(entry, &*files),
+            #[cfg(feature = "wasm")]
+            Backend::Wasm => check_wasm::run_tests(entry, files),
+        };
+        if (report.diagnostics.iter()).any(|d| d.severity == Severity::Error) {
+            let errors = report
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Error);
+            let rendered: String = errors.map(|d| d.render(&report.sources, false)).collect();
+            return self.fail(entry, &rendered);
+        }
+        for test in report.tests {
+            if !self.seen.insert(test.name.clone()) {
+                continue;
+            }
+            match test.failure {
+                None => self.pass(&test.name),
+                Some(failure) => self.fail(&test.name, &format!("{}{failure}", test.output)),
+            }
+        }
+    }
+}
+
+/// A made-up entry file beside a folder's files that imports the folder's unit, to run the
+/// tests in files no entry file imports.
+struct UnitEntry {
+    path: String,
+}
+
+impl Files for UnitEntry {
+    fn read(&self, path: &str) -> Option<String> {
+        if path == self.path {
+            Some("import private \"./\"\n".to_string())
+        } else {
+            Disk.read(path)
+        }
+    }
+
+    fn list(&self, dir: &str) -> Option<Vec<String>> {
+        Disk.list(dir)
+    }
+}
+
+/// Runs the test functions in a `.check` file, or in every `.check` file in a folder and then
+/// the folder's program tests: subfolders with an `expected.txt` or `expected_error.txt`.
 fn test(root: &Path, backend: Backend) -> ExitCode {
-    let mut dirs: Vec<PathBuf> = match fs::read_dir(root) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect(),
+    let mut tally = Tally::default();
+    if let Err(e) = fs::metadata(root) {
+        eprintln!("{}: {e}", root.display());
+        return ExitCode::FAILURE;
+    }
+    if !root.is_dir() {
+        tally.functions(&root.display().to_string(), Arc::new(Disk), backend);
+        return tally.summary();
+    }
+    let mut paths: Vec<PathBuf> = match fs::read_dir(root) {
+        Ok(entries) => entries.filter_map(|e| e.ok().map(|e| e.path())).collect(),
         Err(e) => {
             eprintln!("{}: {e}", root.display());
             return ExitCode::FAILURE;
         }
     };
-    dirs.sort();
-    let (mut passed, mut failed, mut skipped) = (0, 0, 0);
-    for dir in &dirs {
+    paths.sort();
+    let checks = paths
+        .iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "check"));
+    let (entries, unit): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        checks.partition(|p| fs::read_to_string(p).is_ok_and(|text| is_entry_source(&text)));
+    for entry in entries {
+        tally.functions(&entry.display().to_string(), Arc::new(Disk), backend);
+    }
+    if !unit.is_empty() {
+        let path = format!("{}/check-test.check", root.display());
+        tally.functions(&path, Arc::new(UnitEntry { path: path.clone() }), backend);
+    }
+    for dir in paths.iter().filter(|p| p.is_dir()) {
         let name = dir
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         match run_test(dir, backend) {
-            Ok(Tested::Passed) => {
-                passed += 1;
-                println!("ok    {name}");
-            }
-            Ok(Tested::Skipped(note)) => {
-                skipped += 1;
-                println!("skip  {name}\n{note}");
-            }
-            Err(problems) => {
-                failed += 1;
-                println!("FAIL  {name}\n{problems}");
-            }
+            Ok(Tested::Passed) => tally.pass(&name),
+            Ok(Tested::Skipped(note)) => tally.skip(&name, &note),
+            Err(problems) => tally.fail(&name, &problems),
         }
     }
-    println!("{passed} passed, {failed} failed, {skipped} skipped");
-    if failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    tally.summary()
 }
