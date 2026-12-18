@@ -1,17 +1,15 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, BufReader, Cursor, IsTerminal};
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use check_core::copy::Text;
-use check_core::diag::{Code, Severity};
-use check_core::modules::{entry_of, is_entry_source, program_at};
-use check_core::{
-    Files, Outcome, Report, TEST_SEED, TestReport, check_program, run_program, run_tests,
-};
+use check_core::diag::Severity;
+use check_core::modules::{entry_of, is_entry_source};
+use check_core::{Files, Outcome, Report, TestReport, check_program, run_program, run_tests};
 
 mod lsp;
 
@@ -33,16 +31,6 @@ enum Backend {
     Interpreter,
     #[cfg(feature = "wasm")]
     Wasm,
-}
-
-impl Backend {
-    fn unsupported_marker(self) -> Option<&'static str> {
-        match self {
-            Backend::Interpreter => None,
-            #[cfg(feature = "wasm")]
-            Backend::Wasm => Some("wasm_unsupported"),
-        }
-    }
 }
 
 fn dispatch(args: &[String]) -> ExitCode {
@@ -300,136 +288,17 @@ fn check(path: &str) -> ExitCode {
     }
 }
 
-fn test_file(dir: &Path) -> Result<PathBuf, String> {
-    let dir = format!("{}/", dir.display());
-    program_at(&dir, &Disk)
-        .map(PathBuf::from)
-        .map_err(|code| code.message().to_string())
-}
-
-fn strip_final_break(text: &str) -> &str {
-    text.strip_suffix('\n').unwrap_or(text)
-}
-
-enum Tested {
-    Passed,
-    Skipped(String),
-}
-
-fn run_test(dir: &Path, backend: Backend) -> Result<Tested, String> {
-    let file = test_file(dir)?;
-    let path = file.display().to_string();
-    let input = fs::read(dir.join("input.txt")).unwrap_or_default();
-    let (report, stdout) = match backend {
-        Backend::Interpreter => {
-            let mut reader = BufReader::new(Cursor::new(input));
-            let mut output = Vec::new();
-            let report = run_program(
-                &path,
-                &Disk,
-                true,
-                Some(TEST_SEED),
-                &mut reader,
-                &mut output,
-            );
-            (report, String::from_utf8_lossy(&output).to_string())
-        }
-        #[cfg(feature = "wasm")]
-        Backend::Wasm => {
-            let input = check_wasm::MemoryInputPipe::new(input);
-            let output = check_wasm::MemoryOutputPipe::new(usize::MAX);
-            let report =
-                check_wasm::run_program(&path, &Disk, true, Some(TEST_SEED), input, output.clone());
-            (
-                report,
-                String::from_utf8_lossy(&output.contents()).to_string(),
-            )
-        }
-    };
-    let first_error = report
-        .diagnostics
-        .iter()
-        .find(|d| d.severity == Severity::Error);
-    let marked = (backend.unsupported_marker()).is_some_and(|m| dir.join(m).exists());
-    let unsupported = first_error.filter(|d| d.code == Code::wasm_unsupported);
-    match (unsupported, marked) {
-        (Some(d), true) => return Ok(Tested::Skipped(d.render(&report.sources, false))),
-        (Some(d), false) => {
-            let note = "[a test without the wasm_unsupported marker reaches something unsupported]";
-            return Err(format!("{note}\n{}", d.render(&report.sources, false)));
-        }
-        (None, true) => {
-            let note = "[a test with the wasm_unsupported marker compiles, so the marker can go]";
-            return Err(note.to_string());
-        }
-        (None, false) => {}
-    }
-    let error_code = report.error_code();
-    if let Ok(expected) = fs::read_to_string(dir.join("expected_error.txt")) {
-        let expected = expected.trim();
-        return match error_code {
-            Some(code) if code == expected => Ok(Tested::Passed),
-            Some(code) => Err(format!(
-                "expected error {expected}, got {code}\n{}",
-                render(&report, true, false)
-            )),
-            None => Err(format!("expected error {expected}, but it ran without one")),
-        };
-    }
-    let mut problems = String::new();
-    if error_code.is_some() && !matches!(report.outcome, Outcome::Stopped) {
-        problems.push_str(&render(&report, true, false));
-    }
-    let expected =
-        fs::read_to_string(dir.join("expected.txt")).map_err(|e| format!("expected.txt: {e}"))?;
-    if strip_final_break(&expected) != strip_final_break(&stdout) {
-        problems.push_str(&diff(
-            strip_final_break(&expected),
-            strip_final_break(&stdout),
-        ));
-    }
-    if problems.is_empty() {
-        Ok(Tested::Passed)
-    } else {
-        Err(problems)
-    }
-}
-
-fn diff(expected: &str, actual: &str) -> String {
-    let exp: Vec<&str> = expected.split('\n').collect();
-    let act: Vec<&str> = actual.split('\n').collect();
-    let mut out = String::from("output differs (- expected, + actual):\n");
-    for i in 0..exp.len().max(act.len()) {
-        match (exp.get(i), act.get(i)) {
-            (Some(e), Some(a)) if e == a => out.push_str(&format!("  {e}\n")),
-            (e, a) => {
-                if let Some(e) = e {
-                    out.push_str(&format!("- {e}\n"));
-                }
-                if let Some(a) = a {
-                    out.push_str(&format!("+ {a}\n"));
-                }
-            }
-        }
-    }
-    out
-}
-
 #[derive(Default)]
 struct Tally {
     passed: usize,
     failed: usize,
-    skipped: usize,
     /// The test functions run so far, by file and name, so each runs once.
     seen: HashSet<String>,
 }
 
 impl Tally {
     fn summary(&self) -> ExitCode {
-        println!(
-            "{} passed, {} failed, {} skipped",
-            self.passed, self.failed, self.skipped
-        );
+        println!("{} passed, {} failed", self.passed, self.failed);
         if self.failed == 0 {
             ExitCode::SUCCESS
         } else {
@@ -445,11 +314,6 @@ impl Tally {
     fn fail(&mut self, name: &str, problems: &str) {
         self.failed += 1;
         println!("FAIL  {name}\n{problems}");
-    }
-
-    fn skip(&mut self, name: &str, note: &str) {
-        self.skipped += 1;
-        println!("skip  {name}\n{note}");
     }
 
     /// Runs the test functions in `entry` and what it imports.
@@ -499,19 +363,19 @@ impl Files for UnitEntry {
     }
 }
 
-/// Runs the test functions in a `.check` file, or in every `.check` file in a folder and then
-/// the folder's program tests: subfolders with an `expected.txt` or `expected_error.txt`.
+/// Runs the test functions in a `.check` file, or in every `.check` file in a folder.
 fn test(root: &Path, backend: Backend) -> ExitCode {
     let mut tally = Tally::default();
     if let Err(e) = fs::metadata(root) {
         eprintln!("{}: {e}", root.display());
         return ExitCode::FAILURE;
     }
+    let root: PathBuf = root.components().collect();
     if !root.is_dir() {
         tally.functions(&root.display().to_string(), Arc::new(Disk), backend);
         return tally.summary();
     }
-    let mut paths: Vec<PathBuf> = match fs::read_dir(root) {
+    let mut paths: Vec<PathBuf> = match fs::read_dir(&root) {
         Ok(entries) => entries.filter_map(|e| e.ok().map(|e| e.path())).collect(),
         Err(e) => {
             eprintln!("{}: {e}", root.display());
@@ -530,17 +394,6 @@ fn test(root: &Path, backend: Backend) -> ExitCode {
     if !unit.is_empty() {
         let path = format!("{}/check-test.check", root.display());
         tally.functions(&path, Arc::new(UnitEntry { path: path.clone() }), backend);
-    }
-    for dir in paths.iter().filter(|p| p.is_dir()) {
-        let name = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        match run_test(dir, backend) {
-            Ok(Tested::Passed) => tally.pass(&name),
-            Ok(Tested::Skipped(note)) => tally.skip(&name, &note),
-            Err(problems) => tally.fail(&name, &problems),
-        }
     }
     tally.summary()
 }

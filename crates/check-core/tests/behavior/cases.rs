@@ -4438,6 +4438,20 @@ fn a_failed_expect_shows_both_values_and_points_at_the_expect() {
 }
 
 #[test]
+fn a_failed_expect_on_text_with_line_breaks_shows_a_line_diff() {
+    let results = failures(
+        "test func lines() {\n  expect(\"one\\ntwo \\\"2\\\"\\nthree\", \"one\\n2\\nthree\\n\\{four}\")\n}",
+    );
+    let expected = format!(
+        "panic[expect_failed]: {}\n    - {}\n    + {}\n      one\n    - 2\n    + two \"2\"\n      three\n    - {{four}}\n --> test.check:2:3\n",
+        Code::expect_failed.message(),
+        Text::label_expected.get(),
+        Text::label_actual.get()
+    );
+    assert_eq!(results[0].1.as_deref(), Some(expected.as_str()));
+}
+
+#[test]
 fn a_panic_in_a_called_function_fails_only_its_test() {
     let results = failures(
         "func split(n: Int) -> Int { 10 div n }\ntest func splits() { print(split(0)) }\ntest func runsAfter() { expect(1, 1) }",

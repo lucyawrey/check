@@ -37,7 +37,7 @@ pub struct Report {
 }
 
 impl Report {
-    /// The code the program stopped with, as `expected_error.txt` names it.
+    /// The code the program stopped with, as a test's `run` gives it.
     pub fn error_code(&self) -> Option<String> {
         match self.outcome {
             Outcome::Finished => None,
@@ -328,24 +328,80 @@ fn stopped(message: &str, span: Span, err: Option<String>, sources: &Sources) ->
 }
 
 /// A panic's first line, with its reason. A failed `expect`'s reason is the two values as
-/// code, each in a one-item list, on two lines; they're shown on two labelled lines.
+/// code, each in a one-item list, on two lines; they're shown on two labelled lines, or as a
+/// line diff when they're strings spanning several lines.
 pub fn panic_line(code: Code, reason: Option<&str>) -> String {
     let message = code.message();
     let values = reason
         .filter(|_| code == Code::expect_failed)
         .and_then(|r| r.split_once('\n'));
     if let Some((expected, actual)) = values {
-        let unlist = |v: &str| v[1..v.len() - 1].to_string();
+        let (expected, actual) = (unlist(expected), unlist(actual));
+        let (label_expected, label_actual) = (Text::label_expected.get(), Text::label_actual.get());
+        if let (Some(e), Some(a)) = (unquote(expected), unquote(actual))
+            && (e.contains('\n') || a.contains('\n'))
+        {
+            return format!(
+                "panic[{code}]: {message}\n    - {label_expected}\n    + {label_actual}\n{}",
+                line_diff(&e, &a)
+            );
+        }
         return format!(
-            "panic[{code}]: {message}\n    {} {}\n    {} {}\n",
-            Text::label_expected.get(),
-            unlist(expected),
-            Text::label_actual.get(),
-            unlist(actual)
+            "panic[{code}]: {message}\n    {label_expected} {expected}\n    {label_actual} {actual}\n"
         );
     }
     let reason = reason.map(|r| format!(": {r}")).unwrap_or_default();
     format!("panic[{code}]: {message}{reason}\n")
+}
+
+fn unlist(value: &str) -> &str {
+    &value[1..value.len() - 1]
+}
+
+/// The string a string literal printed as code holds, undoing `check_runtime::quote`.
+fn unquote(code: &str) -> Option<String> {
+    let mut chars = code.strip_prefix('"')?.strip_suffix('"')?.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next()? {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            '0' => '\0',
+            'u' => {
+                let hex: String = chars.by_ref().skip(1).take_while(|&c| c != '}').collect();
+                char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
+            }
+            c => c,
+        });
+    }
+    Some(out)
+}
+
+/// Each line of `expected` against the same line of `actual`: `  ` when they match, `-` for
+/// the expected line and `+` for the actual one when they don't.
+fn line_diff(expected: &str, actual: &str) -> String {
+    let (expected, actual): (Vec<_>, Vec<_>) =
+        (expected.split('\n').collect(), actual.split('\n').collect());
+    let mut out = String::new();
+    for i in 0..expected.len().max(actual.len()) {
+        match (expected.get(i), actual.get(i)) {
+            (Some(e), Some(a)) if e == a => out.push_str(&format!("      {e}\n")),
+            (e, a) => {
+                if let Some(e) = e {
+                    out.push_str(&format!("    - {e}\n"));
+                }
+                if let Some(a) = a {
+                    out.push_str(&format!("    + {a}\n"));
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn panic_text(p: &interp::Panic, sources: &Sources) -> String {

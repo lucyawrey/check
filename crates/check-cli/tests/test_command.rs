@@ -38,11 +38,11 @@ fn a_failing_test_function_fails_check_test() {
     );
     let output = check_test(&dir.join("a.check"));
     assert!(!output.status.success());
-    assert_eq!(last_line(&output), "1 passed, 1 failed, 0 skipped");
+    assert_eq!(last_line(&output), "1 passed, 1 failed");
 }
 
 #[test]
-fn a_folder_runs_each_files_tests_once_and_its_program_tests() {
+fn a_folder_runs_each_files_tests_once() {
     let dir = folder(
         "folder",
         &[
@@ -58,11 +58,9 @@ fn a_folder_runs_each_files_tests_once_and_its_program_tests() {
                 "other.check",
                 "import \"./\"\ntest func inOther() { expect(triple(0), 0) }\nprint(triple(4))",
             ),
-            ("hello/main.check", "print(\"hi\")"),
-            ("hello/expected.txt", "hi\n"),
         ],
     );
     let output = check_test(&dir);
     assert!(output.status.success());
-    assert_eq!(last_line(&output), "4 passed, 0 failed, 0 skipped");
+    assert_eq!(last_line(&output), "3 passed, 0 failed");
 }
