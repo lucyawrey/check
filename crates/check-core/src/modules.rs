@@ -75,6 +75,11 @@ const LIBRARY: &[(usize, &str, &str)] = &[
     ),
     (
         STD,
+        "lib/std/test.check",
+        include_str!("../../../lib/std/test.check"),
+    ),
+    (
+        STD,
         "lib/std/package.check",
         include_str!("../../../lib/std/package.check"),
     ),
@@ -82,6 +87,11 @@ const LIBRARY: &[(usize, &str, &str)] = &[
         CLI,
         "lib/cli/io.check",
         include_str!("../../../lib/cli/io.check"),
+    ),
+    (
+        CLI,
+        "lib/cli/run.check",
+        include_str!("../../../lib/cli/run.check"),
     ),
 ];
 
@@ -132,6 +142,30 @@ pub fn entry_of(folder: &str, files: &dyn Files) -> Result<String, Code> {
     let path = normalize(&format!("{folder}{entry}"));
     files.read(&path).ok_or(Code::missing_entry)?;
     Ok(path)
+}
+
+/// The file to run for `path`: the file itself, or for a folder its manifest's entry, its only
+/// `.check` file or its `main.check`.
+pub fn program_at(path: &str, files: &dyn Files) -> Result<String, Code> {
+    if files.read(path).is_some() {
+        return Ok(path.to_string());
+    }
+    let names = files.list(path).ok_or(Code::missing_import)?;
+    let folder = if path.ends_with('/') {
+        path.to_string()
+    } else {
+        format!("{path}/")
+    };
+    if names.iter().any(|n| n == MANIFEST) {
+        return entry_of(&folder, files);
+    }
+    let checks: Vec<&String> = names.iter().filter(|n| n.ends_with(".check")).collect();
+    match checks.as_slice() {
+        [one] => Ok(format!("{folder}{one}")),
+        [] => Err(Code::missing_import),
+        _ if checks.iter().any(|n| *n == "main.check") => Ok(format!("{folder}main.check")),
+        _ => Err(Code::no_entry),
+    }
 }
 
 /// Loads the entry file and the units it imports. `allow_private` lets it use `import private`.
@@ -715,12 +749,12 @@ fn is_entry(file: &File) -> bool {
         })
 }
 
-fn dir_of(path: &str) -> &str {
+pub(crate) fn dir_of(path: &str) -> &str {
     path.rfind('/').map_or("", |i| &path[..=i])
 }
 
 /// Resolves `.` and `..` in a `/`-separated path, keeping a leading or trailing `/`.
-fn normalize(path: &str) -> String {
+pub(crate) fn normalize(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {

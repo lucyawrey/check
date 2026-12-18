@@ -19,6 +19,22 @@ unsafe extern "C" {
 unsafe extern "C" {
     #[link_name = "panic"]
     fn host_panic(code: u32, at: u32, reason: Str, calls: *const u32, count: u32);
+    /// Runs a program for a test's `run`, giving what it printed.
+    #[link_name = "run"]
+    fn host_run(program: Str, input: Str) -> Str;
+    /// The error code the last `run` stopped with, or null.
+    #[link_name = "run_error"]
+    fn host_run_error() -> Str;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_runprogram(program: Str, input: Str, _: u32) -> Str {
+    unsafe { host_run(program, input) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check_runerror(_: u32) -> Str {
+    unsafe { host_run_error() }
 }
 
 #[repr(transparent)]

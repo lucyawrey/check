@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::sync::Arc;
 
 use check_core::modules::MemFiles;
-use check_core::{Files, Report};
+use check_core::{Files, Report, TestReport};
 use check_wasm::{MemoryInputPipe, MemoryOutputPipe};
 
 const NOT_APPLYING: [(&str, &str); 2] = [
@@ -52,4 +53,8 @@ pub fn run_program(
     let report = check_wasm::run_program(entry, files, allow_private, seed, stdin, stdout.clone());
     output.write_all(&stdout.contents()).expect("test output");
     report
+}
+
+pub fn run_tests(entry: &str, files: MemFiles) -> TestReport {
+    check_wasm::run_tests(entry, Arc::new(files))
 }

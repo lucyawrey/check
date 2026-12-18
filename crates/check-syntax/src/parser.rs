@@ -276,6 +276,12 @@ impl<'a> Parser<'a> {
                 }
             } else if self.is_kw("import") {
                 self.import().map(|i| file.imports.push(i))
+            } else if self.is_soft("test") && matches!(self.peek_at(1), Tok::Kw("func")) {
+                self.advance();
+                self.func_decl(false, false).map(|mut d| {
+                    d.is_test = true;
+                    file.stmts.push(Stmt::Func(d))
+                })
             } else {
                 self.statement().map(|s| file.stmts.push(s))
             };
@@ -446,6 +452,7 @@ impl<'a> Parser<'a> {
             && !(self.is_kw("enum")
                 || self.is_kw("func")
                 || self.is_kw("interface")
+                || self.is_external()
                 || self.is_type_decl())
         {
             return self.error(Code::unexpected_token, self.span());
@@ -861,6 +868,7 @@ impl<'a> Parser<'a> {
                         ret: None,
                         body: Some(body),
                         is_private: false,
+                        is_test: false,
                     });
                     return Ok(());
                 }
@@ -1290,6 +1298,7 @@ impl<'a> Parser<'a> {
             ret,
             body,
             is_private: false,
+            is_test: false,
         })
     }
 

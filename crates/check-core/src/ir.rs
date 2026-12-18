@@ -17,6 +17,8 @@ pub struct Program {
     pub funcs: Vec<Func>,
     pub globals: Vec<Ty>,
     pub main: FuncId,
+    /// Under `check test`, a function for each test that runs `main`, then the test.
+    pub tests: Vec<FuncId>,
     pub classes: HashMap<String, Class>,
     pub enums: HashMap<String, Enum>,
     pub types: Vec<Ty>,

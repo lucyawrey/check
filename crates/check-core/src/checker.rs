@@ -332,6 +332,12 @@ pub struct Checker<'s> {
     through_shared: bool,
     /// Set while checking a write path: its variable, when that is a `var`.
     place_root: Option<String>,
+    /// The functions whose bodies are being checked, innermost last.
+    checking: Vec<String>,
+    /// Where each function uses a top-level variable, in its body or a lambda in it.
+    top_level_uses: HashMap<String, Vec<Span>>,
+    /// The functions and methods each function calls or names as a value, and where.
+    uses: HashMap<String, Vec<(String, Span)>>,
 }
 
 pub(crate) const RESERVED_NAMES: &[&str] = &["Maybe", "Some", "None", "Result", "Ok", "Err"];
@@ -341,6 +347,7 @@ pub(crate) const MAYBE: &str = "check.std.Maybe";
 pub const MAP: &str = "Map";
 pub const SET: &str = "Set";
 pub const SHARED: &str = "Shared";
+pub const RUN: &str = "check.cli.run";
 /// The bound a map key or set item's type needs; not a real interface.
 const KEY: &str = "check.std.Key";
 const ANY_GLOBAL: &str = "*";
@@ -403,6 +410,9 @@ pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Ve
         calls_awaiting_changes: Vec::new(),
         through_shared: false,
         place_root: None,
+        checking: Vec::new(),
+        top_level_uses: HashMap::new(),
+        uses: HashMap::new(),
     };
     checker.program(program, library);
     for entry in checker.funcs.values() {
@@ -485,6 +495,9 @@ impl Checker<'_> {
                     {
                         self.error(Code::duplicate_name, decl.span);
                     }
+                    if decl.is_test && !(decl.params.is_empty() && decl.ret.is_none()) {
+                        self.error(Code::test_with_parameters, decl.span);
+                    }
                     self.declare_func(decl, None, None);
                 }
                 Stmt::Let { name, .. } => {
@@ -526,6 +539,7 @@ impl Checker<'_> {
         for name in names {
             self.ensure_checked(&name, Span::default());
         }
+        self.tests_using_top_level();
         self.report_changes(interface_methods);
         self.info.shapes = self.shapes();
         self.changed_copies(program);
@@ -1248,7 +1262,9 @@ impl Checker<'_> {
         }
         self.scopes.push(scope);
         let body = decl.body.as_ref().expect("checked functions have bodies");
+        self.checking.push(name.to_string());
         let ret = self.function_body(body, sig.ret.clone());
+        self.checking.pop();
         self.finish_scope();
         let bounds = std::mem::replace(&mut self.bounds, saved_bounds);
         self.renamed = saved_renamed;
@@ -2230,6 +2246,65 @@ impl Checker<'_> {
             && let Some(f) = self.fns.last_mut()
         {
             f.writes_globals.insert(name.to_string());
+        }
+        self.note_top_level_use(name, Span::default());
+    }
+
+    fn note_top_level_use(&mut self, name: &str, span: Span) {
+        if self.scope_of(name) == Some(0)
+            && let Some(f) = self.checking.last()
+        {
+            self.top_level_uses.entry(f.clone()).or_default().push(span);
+        }
+    }
+
+    /// Records a call of function `callee`, or its use as a value, at `span`.
+    fn note_use(&mut self, callee: &str, span: Span) {
+        if self.funcs[callee].decl.is_test {
+            self.error(Code::test_called, span);
+        }
+        let caller = self.checking.last().cloned();
+        if callee == RUN && !caller.as_ref().is_some_and(|f| self.funcs[f].decl.is_test) {
+            self.error(Code::run_outside_test, span);
+        }
+        if let Some(caller) = caller {
+            let uses = self.uses.entry(caller).or_default();
+            uses.push((callee.to_string(), span));
+        }
+    }
+
+    /// Reports where each test uses a top-level variable, directly or through what it calls,
+    /// since top-level code doesn't run under `check test`.
+    fn tests_using_top_level(&mut self) {
+        let mut reaching: HashSet<&String> = self.top_level_uses.keys().collect();
+        loop {
+            let more: Vec<&String> = (self.uses.iter())
+                .filter(|(f, calls)| {
+                    !reaching.contains(f) && calls.iter().any(|(c, _)| reaching.contains(c))
+                })
+                .map(|(f, _)| f)
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            reaching.extend(more);
+        }
+        let mut spans = Vec::new();
+        for (key, f) in self.funcs.iter().filter(|(_, f)| f.decl.is_test) {
+            let direct = self.top_level_uses.get(key).into_iter().flatten();
+            let calls = self.uses.get(key).into_iter().flatten();
+            let through = calls.filter(|(c, _)| reaching.contains(c)).map(|(_, s)| s);
+            let found: Vec<Span> = direct.chain(through).copied().collect();
+            // A write has no span of its own, so it's reported on the test.
+            spans.extend(found.into_iter().map(|s| match s {
+                Span { start: 0, end: 0 } => f.decl.span,
+                s => s,
+            }));
+        }
+        spans.sort_by_key(|s| s.start);
+        spans.dedup();
+        for span in spans {
+            self.error(Code::test_uses_top_level, span);
         }
     }
 
@@ -3473,9 +3548,11 @@ impl Checker<'_> {
         if let Some(var) = self.lookup(name) {
             let ty = var.ty.clone();
             self.capture(name);
+            self.note_top_level_use(name, span);
             return ty;
         }
         if self.funcs.contains_key(name) {
+            self.note_use(name, span);
             let Some(sig) = self.ensure_checked(name, span) else {
                 return Ty::Error;
             };
@@ -4111,6 +4188,7 @@ impl Checker<'_> {
         args: &[Arg],
         span: Span,
     ) -> Ty {
+        self.note_use(name, span);
         // Checking the body first lets it add key bounds to the type parameters.
         let sig = self.ensure_checked(name, span);
         let map = self.instantiate(name, span);
@@ -4567,6 +4645,7 @@ impl Checker<'_> {
             .collect();
         let mut writes = HashSet::new();
         for key in keys {
+            self.note_use(&key, span);
             self.ensure_checked(&key, span);
             writes.extend(self.funcs[&key].writes_globals.iter().cloned());
         }

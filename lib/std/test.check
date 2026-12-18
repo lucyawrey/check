@@ -1,0 +1,11 @@
+func assert(condition: Bool, reason: String? = None) {
+  if not condition { assertFailed(reason) }
+}
+
+func expect<T: Eq>(actual: T, expected: T) {
+  if actual != expected { expectFailed("{[expected]}\n{[actual]}") }
+}
+
+private external func assertFailed(reason: String?) -> Never
+
+private external func expectFailed(values: String) -> Never

@@ -86,6 +86,10 @@
 - `const_not_constant` a `const` whose value isn't a constant expression
 - `const_cycle` consts defined in terms of each other
 - `external_outside_library` an `external` function outside a library package
+- `test_uses_top_level` a test that uses a top-level `let` or `var`, directly or through what it calls, since top-level code doesn't run under `check test`
+- `test_with_parameters` a `test func` with parameters or `->`
+- `test_called` a `test func` called or used as a value
+- `run_outside_test` `run` called outside a `test func`
 - `misplaced_namespace` a `namespace` line that isn't the first line of the file
 - `missing_import` an import of a file or folder that doesn't exist
 - `folder_without_slash` a folder import without its trailing `/` (`import "lib"`)
@@ -132,6 +136,8 @@
 
 ## Panics
 - `panic_called` `panic(reason)` was called
+- `assert_failed` an `assert` whose condition was false (shows its reason)
+- `expect_failed` an `expect` whose two values differ (shows both)
 - `integer_overflow` integer overflow
 - `division_by_zero` integer division by zero (`div`, `mod`, or `/` with two `Int`s)
 - `or_panic_on_none` `orPanic` on a `None`

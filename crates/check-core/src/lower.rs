@@ -38,6 +38,8 @@ struct Lowerer<'a> {
     locals: Vec<Ty>,
     this: Option<LocalId>,
     in_main: bool,
+    /// The test functions; a failed `try` in one stops it, as in top-level code.
+    tests: HashSet<&'a str>,
     place_lets: Vec<Expr>,
     is_binds: Vec<(&'a str, Root)>,
     lambdas: Vec<(FuncId, Func)>,
@@ -58,6 +60,26 @@ struct Lowerer<'a> {
 }
 
 pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program> {
+    lower_roots(program, library, info, None)
+}
+
+/// The program for running the test functions `tests`: `main` builds consts and data values,
+/// without top-level statements, and `Program::tests` runs `main` then each test.
+pub fn lower_tests(
+    program: &[Stmt],
+    library: &[Stmt],
+    info: &Info,
+    tests: &[String],
+) -> Lowered<Program> {
+    lower_roots(program, library, info, Some(tests))
+}
+
+fn lower_roots<'a>(
+    program: &'a [Stmt],
+    library: &'a [Stmt],
+    info: &'a Info,
+    tests: Option<&'a [String]>,
+) -> Lowered<Program> {
     let mut decls = HashMap::new();
     let mut class_decls = HashMap::new();
     let mut interfaces = HashSet::new();
@@ -113,6 +135,7 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         locals: Vec::new(),
         this: None,
         in_main: true,
+        tests: tests.into_iter().flatten().map(String::as_str).collect(),
         place_lets: Vec::new(),
         is_binds: Vec::new(),
         lambdas: Vec::new(),
@@ -142,7 +165,9 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
         let read = lowerer.const_read(key, Span::default())?;
         body.push(expr(Ty::Void, Span::default(), ExprKind::Seq(vec![read])));
     }
-    body.extend(lowerer.stmts(program, true)?);
+    if tests.is_none() {
+        body.extend(lowerer.stmts(program, true)?);
+    }
     let main = Func {
         name: "main".to_string(),
         params: 0,
@@ -155,6 +180,33 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
     lowerer.in_main = false;
     let globals = lowerer.scopes.pop().expect("the top-level scope");
     let mut funcs = vec![Some(main)];
+    let mut test_ids = Vec::new();
+    for key in tests.into_iter().flatten() {
+        let decl = lowerer.decls[key.as_str()];
+        let (id, _) = lowerer.func_id(decl, decl.id, None, decl.span)?;
+        let Ty::Func(_, ret) = lowerer.ty(decl.id) else {
+            unreachable!("a function's type is a function type");
+        };
+        // Untraced calls, so a failure's calls start inside the test.
+        let at = Span::default();
+        let call = |id, ty| {
+            expr(
+                Ty::Void,
+                at,
+                ExprKind::Seq(vec![expr(ty, at, ExprKind::Call(id, Vec::new()))]),
+            )
+        };
+        let body = vec![call(0, Ty::Void), call(id, *ret)];
+        test_ids.push(lowerer.new_func(Func {
+            name: format!("test {key}"),
+            params: 0,
+            refs: Vec::new(),
+            locals: Vec::new(),
+            ret: Ty::Void,
+            body: expr(Ty::Void, at, ExprKind::Block(body)),
+            captures: None,
+        }));
+    }
     loop {
         funcs.resize_with(lowerer.ids.len() + 1, || None);
         for (id, func) in lowerer.lambdas.drain(..) {
@@ -192,6 +244,7 @@ pub fn lower(program: &[Stmt], library: &[Stmt], info: &Info) -> Lowered<Program
             .collect(),
         globals: lowerer.globals,
         main: 0,
+        tests: test_ids,
         implementers,
         classes: lowerer.classes,
         enums: lowerer.enums,
@@ -371,6 +424,16 @@ enum Given<'a> {
     Value(Expr),
 }
 
+/// The std functions that panic, and the panic each one raises.
+fn panic_of(decl: &FuncDecl) -> Option<Panic> {
+    match decl.name.as_str() {
+        "check.std.panic" => Some(Panic::PanicCalled),
+        "check.std.assertFailed" => Some(Panic::AssertFailed),
+        "check.std.expectFailed" => Some(Panic::ExpectFailed),
+        _ => None,
+    }
+}
+
 fn external_name(decl: &FuncDecl) -> String {
     (decl.name.strip_prefix("check.std."))
         .or_else(|| decl.name.strip_prefix("check.cli."))
@@ -428,6 +491,7 @@ fn type_map(params: &[String], args: &[Ty]) -> HashMap<String, Ty> {
 impl<'a> Lowerer<'a> {
     fn func(&mut self, instance: Instance<'a>) -> Lowered<Func> {
         let decl = instance.decl;
+        self.in_main = self.tests.contains(decl.name.as_str());
         self.type_args = instance.type_args;
         let Ty::Func(params, ret) = self.ty(decl.id) else {
             unreachable!("a function's type is a function type");
@@ -1943,13 +2007,13 @@ impl<'a> Lowerer<'a> {
                 _ => unsupported(callee.span),
             };
         };
-        if decl.name == "check.std.panic" {
+        if let Some(code) = panic_of(decl) {
             let params = self.params_of(decl, &HashMap::new());
             let (_, mut reason) = self.args(params, args, &HashMap::new(), e.span)?;
             let Some(Arg::Value(reason)) = reason.pop() else {
                 return unsupported(e.span);
             };
-            return Ok(ExprKind::Panic(Panic::PanicCalled, Box::new(reason)));
+            return Ok(ExprKind::Panic(code, Box::new(reason)));
         }
         if decl.body.is_none() {
             return self.external(e, decl, Vec::new(), args, &HashMap::new());
@@ -1979,9 +2043,9 @@ impl<'a> Lowerer<'a> {
         let mut values =
             (1..locals.len()).map(|i| expr(locals[i].clone(), Span::default(), ExprKind::Local(i)));
         let kind = match decl.body {
-            _ if decl.name == "check.std.panic" => {
+            _ if let Some(code) = panic_of(decl) => {
                 let reason = values.next_back().expect("a reason");
-                ExprKind::Panic(Panic::PanicCalled, Box::new(reason))
+                ExprKind::Panic(code, Box::new(reason))
             }
             None => ExprKind::External(external_name(decl), values.collect()),
             Some(_) => {

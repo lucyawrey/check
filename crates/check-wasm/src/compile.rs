@@ -107,7 +107,14 @@ pub fn compile(program: &Program, runtime: &[u8]) -> Compiled<Vec<u8>> {
         g.helper(&helper);
         next += 1;
     }
-    g.start(base + program.main as u32);
+    g.start("_start", base + program.main as u32);
+    for (i, &test) in program.tests.iter().enumerate() {
+        g.start(&format!("check_test_{i}"), base + test as u32);
+    }
+    let new_string = g.rt("check_new_string");
+    g.m.export_func("check_new_string", new_string);
+    let seed_random = g.rt("check_seed_random");
+    g.m.export_func("check_seed_random", seed_random);
     Ok(g.m.finish())
 }
 
@@ -1215,7 +1222,8 @@ impl<'p> Gen<'p> {
         self.call_rt(name);
     }
 
-    fn start(&mut self, main: u32) {
+    /// Exports `name`: builds the string literals and constants, then calls `main`.
+    fn start(&mut self, name: &str, main: u32) {
         let new_string = self.rt("check_new_string");
         let mut body = Vec::new();
         let mut f = InstructionSink::new(&mut body);
@@ -1239,9 +1247,7 @@ impl<'p> Gen<'p> {
         }
         f.call(main);
         let start = self.m.func(&[], &[], &[], &body);
-        self.m.export_func("_start", start);
-        let seed_random = self.rt("check_seed_random");
-        self.m.export_func("check_seed_random", seed_random);
+        self.m.export_func(name, start);
     }
 
     fn literal(&mut self, text: &str) {
