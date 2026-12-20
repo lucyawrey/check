@@ -68,11 +68,17 @@ fn a_folder_runs_each_files_tests_once() {
 
 #[cfg(feature = "wasm")]
 #[test]
-fn all_runs_each_test_on_both_backends() {
-    let dir = folder("all", &[("a.check", "test func passes() { expect(1, 1) }")]);
+fn all_shows_each_test_once_for_both_backends() {
+    let dir = folder(
+        "all",
+        &[(
+            "a.check",
+            "test func passes() { expect(1, 1) }\ntest func fails() { expect(1, 2) }",
+        )],
+    );
     let output = check_test(&["--all"], &dir.join("a.check"));
-    assert!(output.status.success());
+    assert!(!output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("ok    interpreter ") && stdout.contains("ok    wasm "));
-    assert_eq!(last_line(&output), "2 passed, 0 failed");
+    assert!(stdout.contains("ok    ") && stdout.contains("a.check fails\n"));
+    assert_eq!(last_line(&output), "1 passed, 1 failed");
 }

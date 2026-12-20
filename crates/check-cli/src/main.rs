@@ -306,14 +306,26 @@ fn check(path: &str) -> ExitCode {
 struct Tally {
     passed: usize,
     failed: usize,
+    /// How many backends the tests run on.
+    backends: usize,
     /// The test functions run so far on this backend, by file and name, so each runs once.
     seen: HashSet<String>,
-    /// The backend's name, shown on each result when tests run on more than one.
-    backend: Option<&'static str>,
+    /// Each test's results so far, in the order the tests first ran.
+    results: Vec<TestResult>,
+}
+
+struct TestResult {
+    name: String,
+    /// The backends the test failed on, each with what went wrong.
+    failures: Vec<(&'static str, String)>,
+    shown: bool,
 }
 
 impl Tally {
-    fn summary(&self) -> ExitCode {
+    fn summary(&mut self) -> ExitCode {
+        for i in 0..self.results.len() {
+            self.show(i);
+        }
         println!("{} passed, {} failed", self.passed, self.failed);
         if self.failed == 0 {
             ExitCode::SUCCESS
@@ -322,25 +334,67 @@ impl Tally {
         }
     }
 
-    fn pass(&mut self, name: &str) {
-        self.passed += 1;
-        println!("ok    {}", self.label(name));
+    /// Records a test's result on `backend`, and shows it once it has run on the last one.
+    fn record(&mut self, name: &str, backend: Backend, failure: Option<String>, last: bool) {
+        let i = match self.results.iter().position(|r| r.name == name) {
+            Some(i) => i,
+            None => {
+                self.results.push(TestResult {
+                    name: name.to_string(),
+                    failures: Vec::new(),
+                    shown: false,
+                });
+                self.results.len() - 1
+            }
+        };
+        if let Some(failure) = failure {
+            self.results[i].failures.push((backend.name(), failure));
+        }
+        if last {
+            self.show(i);
+        }
     }
 
-    fn fail(&mut self, name: &str, problems: &str) {
+    fn show(&mut self, i: usize) {
+        let result = &mut self.results[i];
+        if result.shown {
+            return;
+        }
+        result.shown = true;
+        let name = &result.name;
+        let failures = &result.failures;
+        if failures.is_empty() {
+            self.passed += 1;
+            println!("ok    {name}");
+            return;
+        }
         self.failed += 1;
-        println!("FAIL  {}\n{problems}", self.label(name));
-    }
-
-    fn label(&self, name: &str) -> String {
-        match self.backend {
-            Some(backend) => format!("{backend} {name}"),
-            None => name.to_string(),
+        if failures.len() == self.backends {
+            println!("FAIL  {name}");
+        } else {
+            let on: Vec<&str> = failures.iter().map(|(backend, _)| *backend).collect();
+            println!("FAIL  {name} ({})", on.join(", "));
+        }
+        if failures
+            .iter()
+            .all(|(_, problems)| *problems == failures[0].1)
+        {
+            println!("{}", failures[0].1);
+        } else {
+            for (backend, problems) in failures {
+                println!("{backend}:\n{problems}");
+            }
         }
     }
 
     /// Runs the test functions in `entry` and what it imports.
-    fn functions(&mut self, entry: &str, files: Arc<dyn Files + Send + Sync>, backend: Backend) {
+    fn functions(
+        &mut self,
+        entry: &str,
+        files: Arc<dyn Files + Send + Sync>,
+        backend: Backend,
+        last: bool,
+    ) {
         let report: TestReport = match backend {
             Backend::Interpreter => run_tests(entry, &*files),
             #[cfg(feature = "wasm")]
@@ -352,16 +406,14 @@ impl Tally {
                 .iter()
                 .filter(|d| d.severity == Severity::Error);
             let rendered: String = errors.map(|d| d.render(&report.sources, false)).collect();
-            return self.fail(entry, &rendered);
+            return self.record(entry, backend, Some(rendered), last);
         }
         for test in report.tests {
             if !self.seen.insert(test.name.clone()) {
                 continue;
             }
-            match test.failure {
-                None => self.pass(&test.name),
-                Some(failure) => self.fail(&test.name, &format!("{}{failure}", test.output)),
-            }
+            let failure = (test.failure).map(|failure| format!("{}{failure}", test.output));
+            self.record(&test.name, backend, failure, last);
         }
     }
 }
@@ -396,12 +448,14 @@ fn test(root: &Path, backends: &[Backend]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut tally = Tally::default();
-    for &backend in backends {
+    let mut tally = Tally {
+        backends: backends.len(),
+        ..Tally::default()
+    };
+    for (i, &backend) in backends.iter().enumerate() {
         tally.seen.clear();
-        tally.backend = (backends.len() > 1).then(|| backend.name());
         for (entry, files) in &runs {
-            tally.functions(entry, files.clone(), backend);
+            tally.functions(entry, files.clone(), backend, i == backends.len() - 1);
         }
     }
     tally.summary()
