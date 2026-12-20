@@ -1,7 +1,7 @@
 class RunResult(output: String, error: String?)
 
-func run(program: String, input: String = "") -> RunResult {
-  let output = runProgram(program, input)
+func run(program: String, input: String[] = []) -> RunResult {
+  let output = runProgram(program, input.map(func(line) => "{line}\n").join(""))
   RunResult(output, runError())
 }
 

@@ -4520,7 +4520,7 @@ fn run_gives_a_programs_output_or_the_error_it_stopped_with() {
     let results = test_results(&[
         (
             "test.check",
-            "test func greets() {\n  let r = run(\"hello/\", input = \"Ana\")\n  expect(r.output, \"Hi Ana\")\n  expect(r.error, None)\n}\n\
+            "test func greets() {\n  let r = run(\"hello/\", input = [\"Ana\"])\n  expect(r.output, \"Hi Ana\")\n  expect(r.error, None)\n}\n\
              test func panics() { expect(run(\"panics.check\").error, Some(\"panic_called\")) }\n\
              test func stops() { expect(run(\"stops.check\").error, Some(\"try_stopped\")) }\n\
              test func doesntCheck() { expect(run(\"broken.check\").error, Some(\"type_mismatch\")) }\n\

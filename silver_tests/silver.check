@@ -31,7 +31,7 @@ test func helloWorld() {
 }
 
 test func helloWorldPlus() {
-  let result = run("hello_world_plus/", input = "hello\n")
+  let result = run("hello_world_plus/", input = ["hello"])
   expect(result.error, None)
   expect(result.output, "Hello, World!")
 }
@@ -92,7 +92,7 @@ test func shapes() {
 }
 
 test func textAdventure() {
-  let result = run("text_adventure/", input = "\n\n\nAzalea\n\n")
+  let result = run("text_adventure/", input = ["", "", "", "Azalea", ""])
   expect(result.error, None)
   expect(result.output, """
     Welcome to Awakening Quest! Check's premier for-testing-purposes only text adventure.
@@ -107,7 +107,7 @@ test func textAdventure() {
 }
 
 test func wordCount() {
-  let result = run("word_count/", input = "the cat sat\non the mat\nthe end\n")
+  let result = run("word_count/", input = ["the cat sat", "on the mat", "the end"])
   expect(result.error, None)
   expect(result.output, """
     the: 3
