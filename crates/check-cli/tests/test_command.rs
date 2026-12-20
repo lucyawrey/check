@@ -14,9 +14,10 @@ fn folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
     dir
 }
 
-fn check_test(path: &Path) -> Output {
+fn check_test(flags: &[&str], path: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_check"))
         .arg("test")
+        .args(flags)
         .arg(path)
         .output()
         .expect("run check test")
@@ -36,7 +37,7 @@ fn a_failing_test_function_fails_check_test() {
             "test func passes() { expect(1, 1) }\ntest func fails() { expect(1, 2) }",
         )],
     );
-    let output = check_test(&dir.join("a.check"));
+    let output = check_test(&[], &dir.join("a.check"));
     assert!(!output.status.success());
     assert_eq!(last_line(&output), "1 passed, 1 failed");
 }
@@ -60,7 +61,18 @@ fn a_folder_runs_each_files_tests_once() {
             ),
         ],
     );
-    let output = check_test(&dir);
+    let output = check_test(&[], &dir);
     assert!(output.status.success());
     assert_eq!(last_line(&output), "3 passed, 0 failed");
+}
+
+#[cfg(feature = "wasm")]
+#[test]
+fn all_runs_each_test_on_both_backends() {
+    let dir = folder("all", &[("a.check", "test func passes() { expect(1, 1) }")]);
+    let output = check_test(&["--all"], &dir.join("a.check"));
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ok    interpreter ") && stdout.contains("ok    wasm "));
+    assert_eq!(last_line(&output), "2 passed, 0 failed");
 }

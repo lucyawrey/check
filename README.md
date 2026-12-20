@@ -41,7 +41,7 @@ Run language tests:
 cargo run -q -p check-cli -- test silver_tests/
 ```
 
-`test --wasm` runs them through WebAssembly instead.
+`test --wasm` runs them through WebAssembly instead, and `test --all` runs them both ways.
 
 ## Install
 

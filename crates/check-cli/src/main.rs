@@ -33,13 +33,27 @@ enum Backend {
     Wasm,
 }
 
+impl Backend {
+    fn name(self) -> &'static str {
+        match self {
+            Backend::Interpreter => "interpreter",
+            #[cfg(feature = "wasm")]
+            Backend::Wasm => "wasm",
+        }
+    }
+}
+
 fn dispatch(args: &[String]) -> ExitCode {
     match args {
         [cmd, flags @ ..] if cmd == "run" => run_command(flags),
-        [cmd, path] if cmd == "test" => test(Path::new(path), Backend::Interpreter),
+        [cmd, path] if cmd == "test" => test(Path::new(path), &[Backend::Interpreter]),
         #[cfg(feature = "wasm")]
         [cmd, flag, path] if cmd == "test" && flag == "--wasm" => {
-            test(Path::new(path), Backend::Wasm)
+            test(Path::new(path), &[Backend::Wasm])
+        }
+        #[cfg(feature = "wasm")]
+        [cmd, flag, path] if cmd == "test" && flag == "--all" => {
+            test(Path::new(path), &[Backend::Interpreter, Backend::Wasm])
         }
         [cmd, path, flags @ ..] if cmd == "tidy" => match tidy_options(flags) {
             Some((levels, dry_run)) => tidy(path, &levels, dry_run),
@@ -52,13 +66,13 @@ fn dispatch(args: &[String]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    let wasm = if cfg!(feature = "wasm") {
-        "[--wasm] "
+    let (wasm, backends) = if cfg!(feature = "wasm") {
+        ("[--wasm] ", "[--wasm | --all] ")
     } else {
-        ""
+        ("", "")
     };
     eprintln!(
-        "usage: check <path> | check run {wasm}[--seed <n>] <path> | check test {wasm}<file or folder> | check tidy <path> [--only style,error] [--dry-run] | check lsp"
+        "usage: check <path> | check run {wasm}[--seed <n>] <path> | check test {backends}<file or folder> | check tidy <path> [--only style,error] [--dry-run] | check lsp"
     );
     ExitCode::from(2)
 }
@@ -292,8 +306,10 @@ fn check(path: &str) -> ExitCode {
 struct Tally {
     passed: usize,
     failed: usize,
-    /// The test functions run so far, by file and name, so each runs once.
+    /// The test functions run so far on this backend, by file and name, so each runs once.
     seen: HashSet<String>,
+    /// The backend's name, shown on each result when tests run on more than one.
+    backend: Option<&'static str>,
 }
 
 impl Tally {
@@ -308,12 +324,19 @@ impl Tally {
 
     fn pass(&mut self, name: &str) {
         self.passed += 1;
-        println!("ok    {name}");
+        println!("ok    {}", self.label(name));
     }
 
     fn fail(&mut self, name: &str, problems: &str) {
         self.failed += 1;
-        println!("FAIL  {name}\n{problems}");
+        println!("FAIL  {}\n{problems}", self.label(name));
+    }
+
+    fn label(&self, name: &str) -> String {
+        match self.backend {
+            Some(backend) => format!("{backend} {name}"),
+            None => name.to_string(),
+        }
     }
 
     /// Runs the test functions in `entry` and what it imports.
@@ -363,37 +386,52 @@ impl Files for UnitEntry {
     }
 }
 
-/// Runs the test functions in a `.check` file, or in every `.check` file in a folder.
-fn test(root: &Path, backend: Backend) -> ExitCode {
-    let mut tally = Tally::default();
-    if let Err(e) = fs::metadata(root) {
-        eprintln!("{}: {e}", root.display());
-        return ExitCode::FAILURE;
-    }
-    let root: PathBuf = root.components().collect();
-    if !root.is_dir() {
-        tally.functions(&root.display().to_string(), Arc::new(Disk), backend);
-        return tally.summary();
-    }
-    let mut paths: Vec<PathBuf> = match fs::read_dir(&root) {
-        Ok(entries) => entries.filter_map(|e| e.ok().map(|e| e.path())).collect(),
+/// Runs the test functions in a `.check` file, or in every `.check` file in a folder, on each
+/// backend.
+fn test(root: &Path, backends: &[Backend]) -> ExitCode {
+    let runs = match test_runs(root) {
+        Ok(runs) => runs,
         Err(e) => {
             eprintln!("{}: {e}", root.display());
             return ExitCode::FAILURE;
         }
     };
+    let mut tally = Tally::default();
+    for &backend in backends {
+        tally.seen.clear();
+        tally.backend = (backends.len() > 1).then(|| backend.name());
+        for (entry, files) in &runs {
+            tally.functions(entry, files.clone(), backend);
+        }
+    }
+    tally.summary()
+}
+
+type TestRun = (String, Arc<dyn Files + Send + Sync>);
+
+/// The entry files to run tests from, each with the files it reads.
+fn test_runs(root: &Path) -> std::io::Result<Vec<TestRun>> {
+    fs::metadata(root)?;
+    let root: PathBuf = root.components().collect();
+    if !root.is_dir() {
+        return Ok(vec![(root.display().to_string(), Arc::new(Disk))]);
+    }
+    let mut paths: Vec<PathBuf> = (fs::read_dir(&root)?)
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
     paths.sort();
     let checks = paths
         .iter()
         .filter(|p| p.extension().is_some_and(|x| x == "check"));
     let (entries, unit): (Vec<&PathBuf>, Vec<&PathBuf>) =
         checks.partition(|p| fs::read_to_string(p).is_ok_and(|text| is_entry_source(&text)));
-    for entry in entries {
-        tally.functions(&entry.display().to_string(), Arc::new(Disk), backend);
-    }
+    let mut runs: Vec<TestRun> = entries
+        .into_iter()
+        .map(|entry| (entry.display().to_string(), Arc::new(Disk) as _))
+        .collect();
     if !unit.is_empty() {
         let path = format!("{}/check-test.check", root.display());
-        tally.functions(&path, Arc::new(UnitEntry { path: path.clone() }), backend);
+        runs.push((path.clone(), Arc::new(UnitEntry { path })));
     }
-    tally.summary()
+    Ok(runs)
 }
