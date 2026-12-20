@@ -48,7 +48,8 @@ pub fn resolve(
         }
         for stmt in &file.stmts {
             let (name, is_private, is_type) = match stmt {
-                Stmt::Func(d) => (&d.name, d.is_private, false),
+                // Nothing can call a test, so like a private name it never clashes.
+                Stmt::Func(d) => (&d.name, d.is_private || d.is_test, false),
                 Stmt::Class(d) => (&d.name, d.is_private, true),
                 Stmt::Interface(d) => (&d.name, d.is_private, true),
                 Stmt::Data(d) => (&d.name, d.is_private, false),

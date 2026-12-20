@@ -3,11 +3,11 @@ use std::io::Cursor;
 
 use check_core::ast::Stmt;
 use check_core::copy::Text;
-use check_core::diag::Severity;
+use check_core::diag::{Code, Severity};
 use check_core::modules::{MemFiles, entry_of};
 use check_core::{Outcome, Report};
 
-use crate::backend::{run_program, run_source};
+use crate::backend::{run_program, run_source, run_tests};
 
 fn output(src: &str) -> String {
     let mut out = Vec::new();
@@ -4376,4 +4376,276 @@ fn a_name_bound_to_a_value_that_never_arrives_can_still_be_used() {
         "1"
     );
     panics_with("let y = panic(\"boom\")\nlet z = y", "panic_called");
+}
+
+/// Each test's name, its failure text, and what it printed, for the tests in `files`, run from
+/// the first file.
+fn test_results(files: &[(&str, &str)]) -> Vec<(String, Option<String>, String)> {
+    let mem = MemFiles(
+        files
+            .iter()
+            .map(|(p, s)| (p.to_string(), s.to_string()))
+            .collect(),
+    );
+    let report = run_tests(files[0].0, mem);
+    let errors: Vec<String> = (report.diagnostics.iter())
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.code.to_string())
+        .collect();
+    assert!(errors.is_empty(), "unexpected errors {errors:?}");
+    (report.tests.into_iter())
+        .map(|t| (t.name, t.failure, t.output))
+        .collect()
+}
+
+fn failures(src: &str) -> Vec<(String, Option<String>)> {
+    (test_results(&[("test.check", src)]).into_iter())
+        .map(|(name, failure, _)| (name, failure))
+        .collect()
+}
+
+fn failure_code(failure: &Option<String>) -> Option<&str> {
+    let failure = failure.as_deref()?;
+    failure.strip_prefix("panic[")?.split(']').next()
+}
+
+#[test]
+fn a_test_passes_unless_an_assert_fails() {
+    let results = failures(
+        "test func holds() { assert(1 + 1 == 2) }\ntest func fails() { assert(1 + 1 == 3, \"maths\") }",
+    );
+    assert_eq!(results[0], ("test.check holds".to_string(), None));
+    assert_eq!(results[1].0, "test.check fails");
+    assert_eq!(failure_code(&results[1].1), Some("assert_failed"));
+    assert!(results[1].1.as_deref().unwrap().contains(": maths\n"));
+}
+
+#[test]
+fn a_failed_expect_shows_both_values_and_points_at_the_expect() {
+    let results = failures(
+        "func double(n: Int) -> Int { n * 2 }\n\ntest func doubles() {\n  expect(double(3), 7)\n}",
+    );
+    let expected = format!(
+        "panic[expect_failed]: {}\n    {} 7\n    {} 6\n --> test.check:4:3\n",
+        Code::expect_failed.message(),
+        Text::label_expected.get(),
+        Text::label_actual.get()
+    );
+    assert_eq!(results[0].1.as_deref(), Some(expected.as_str()));
+    let results = failures("test func words() { expect([\"a\"], [\"b\"]) }");
+    let failure = results[0].1.as_deref().unwrap();
+    assert!(failure.contains(&format!("{} [\"b\"]\n", Text::label_expected.get())));
+}
+
+#[test]
+fn a_failed_expect_on_text_with_line_breaks_shows_a_line_diff() {
+    let results = failures(
+        "test func lines() {\n  expect(\"one\\ntwo \\\"2\\\"\\nthree\", \"one\\n2\\nthree\\n\\{four}\")\n}",
+    );
+    let expected = format!(
+        "panic[expect_failed]: {}\n    - {}\n    + {}\n      one\n    - 2\n    + two \"2\"\n      three\n    - {{four}}\n --> test.check:2:3\n",
+        Code::expect_failed.message(),
+        Text::label_expected.get(),
+        Text::label_actual.get()
+    );
+    assert_eq!(results[0].1.as_deref(), Some(expected.as_str()));
+}
+
+#[test]
+fn a_failed_expect_keeps_values_with_line_breaks_apart() {
+    let results = failures(
+        "class Line: Printable {\n  let n: Int\n  func toString() -> String { \"{this.n}\\n:\" }\n}\n\
+         test func lines() { expect(Line(1), Line(2)) }",
+    );
+    let expected = format!(
+        "panic[expect_failed]: {}\n    {} 2\n:\n    {} 1\n:\n --> test.check:5:21\n",
+        Code::expect_failed.message(),
+        Text::label_expected.get(),
+        Text::label_actual.get()
+    );
+    assert_eq!(results[0].1.as_deref(), Some(expected.as_str()));
+}
+
+#[test]
+fn a_panic_in_a_called_function_fails_only_its_test() {
+    let results = failures(
+        "func split(n: Int) -> Int { 10 div n }\ntest func splits() { print(split(0)) }\ntest func runsAfter() { expect(1, 1) }",
+    );
+    let failure = results[0].1.as_deref().unwrap();
+    assert!(failure.starts_with("panic[division_by_zero]"), "{failure}");
+    assert!(
+        failure.ends_with(" --> test.check:1:29\n    at test.check:2:28\n"),
+        "{failure}"
+    );
+    assert_eq!(results[1].1, None);
+}
+
+#[test]
+fn a_test_ending_on_a_failed_try_fails_where_it_stopped() {
+    let results = failures("test func parses() {\n  let n = try Int.parse(\"x\")\n  print(n)\n}");
+    let expected = format!("{} at test.check:2:11\n", Text::test_stopped.get());
+    assert_eq!(results[0].1.as_deref(), Some(expected.as_str()));
+}
+
+#[test]
+fn a_test_returning_none_fails_at_the_test() {
+    let results = failures(
+        "test func parses() {\n  let n = try Int.parse(\"1\")\n  if n == 1 { return None }\n}",
+    );
+    let expected = format!("{} at test.check:1:6\n", Text::test_stopped.get());
+    assert_eq!(results[0].1.as_deref(), Some(expected.as_str()));
+}
+
+#[test]
+fn every_test_starts_from_the_same_seed() {
+    let results = test_results(&[(
+        "test.check",
+        "test func one() { print(random(1..1000)) }\ntest func two() { print(random(1..1000)) }",
+    )]);
+    assert_eq!(results[0].2, results[1].2);
+}
+
+#[test]
+fn a_tests_output_is_kept() {
+    let results = test_results(&[(
+        "test.check",
+        "test func fails() {\n  print(\"before\")\n  assert(false)\n}",
+    )]);
+    assert_eq!(results[0].2, "before\n");
+}
+
+#[test]
+fn top_level_statements_run_in_a_program_but_not_in_its_tests() {
+    let src = "print(\"top\")\ntest func inner() { print(\"test\") }";
+    assert_eq!(test_results(&[("test.check", src)])[0].2, "test\n");
+    assert_eq!(output(src), "top");
+}
+
+#[test]
+fn tests_in_imported_code_run_and_tests_in_std_dont() {
+    let names: Vec<String> = test_results(&[
+        (
+            "main.check",
+            "import \"lib/\"\ntest func inMain() { expect(triple(1), 3) }",
+        ),
+        (
+            "lib/lib.check",
+            "func triple(n: Int) -> Int { n * 3 }\ntest func inLib() { expect(triple(2), 6) }",
+        ),
+    ])
+    .into_iter()
+    .map(|(name, ..)| name)
+    .collect();
+    assert_eq!(names, ["lib/lib.check inLib", "main.check inMain"]);
+}
+
+#[test]
+fn run_gives_a_programs_output_or_the_error_it_stopped_with() {
+    let results = test_results(&[
+        (
+            "test.check",
+            "test func greets() {\n  let r = run(\"hello/\", input = [\"Ana\"])\n  expect(r.output, \"Hi Ana\")\n  expect(r.error, None)\n}\n\
+             test func panics() { expect(run(\"panics.check\").error, Some(\"panic_called\")) }\n\
+             test func stops() { expect(run(\"stops.check\").error, Some(\"try_stopped\")) }\n\
+             test func doesntCheck() { expect(run(\"broken.check\").error, Some(\"type_mismatch\")) }\n\
+             test func missing() { expect(run(\"nope.check\").error, Some(\"missing_import\")) }",
+        ),
+        (
+            "hello/main.check",
+            "let name = input() ?? \"nobody\"\nprint(\"Hi {name}\")",
+        ),
+        ("panics.check", "print(\"x\")\npanic(\"boom\")"),
+        ("stops.check", "let n = try Int.parse(\"x\")"),
+        ("broken.check", "let n: Int = \"x\""),
+    ]);
+    for (name, failure, _) in results {
+        assert_eq!(failure, None, "{name}");
+    }
+}
+
+#[test]
+fn a_const_that_panics_fails_every_test_the_same_way() {
+    let results = failures(
+        "class Game {\n  const bad = 1 div 0\n}\ntest func usesIt() { expect(Game.bad, 1) }\ntest func doesnt() { expect(1, 1) }",
+    );
+    assert_eq!(failure_code(&results[0].1), Some("division_by_zero"));
+    assert_eq!(results[0].1, results[1].1);
+}
+
+#[test]
+fn a_test_using_top_level_variables_is_an_error() {
+    let globals = "let lives = 3\nvar score = 0\nfunc getLives() -> Int { lives }\n";
+    for test in [
+        "test func t() { expect(lives, 3) }",
+        "test func t() { expect(getLives(), 3) }",
+        "func bump() { score += 1 }\ntest func t() { bump() }",
+        "test func t() {\n  let f = getLives\n  expect(f(), 3)\n}",
+        "test func t() {\n  let f = func() => lives\n  expect(f(), 3)\n}",
+        "func count(n: Int) -> Int { if n == 0 { lives } else { count(n - 1) } }\ntest func t() { expect(count(2), 3) }",
+        "class P(name: String)\nimplement P {\n  func lives() -> Int { getLives() }\n}\ntest func t() { expect(P(\"a\").lives(), 3) }",
+        "class Q {\n  var n: Int\n  init { score += 1 }\n}\ntest func t() { let q = Q(1) }",
+    ] {
+        assert_eq!(
+            first_error(&format!("{globals}{test}")),
+            "test_uses_top_level",
+            "{test}"
+        );
+    }
+}
+
+#[test]
+fn a_test_calling_a_function_value_it_was_given_is_fine() {
+    let src = "func apply(f: func() -> Int) -> Int { f() }\nclass Box(f: func() -> Int)\n\
+               test func t() {\n  expect(apply(func() => 3), 3)\n  let f = Box(func() => 4).f\n  expect(f(), 4)\n}";
+    assert_eq!(first_error(src), "");
+}
+
+#[test]
+fn a_test_takes_nothing_and_nothing_calls_it() {
+    assert_eq!(
+        first_error("test func t(n: Int) { }"),
+        "test_with_parameters"
+    );
+    assert_eq!(
+        first_error("test func t() -> Int { 1 }"),
+        "test_with_parameters"
+    );
+    assert_eq!(
+        first_error("test func t() { }\ntest func u() { t() }"),
+        "test_called"
+    );
+    assert_eq!(first_error("test func t() { }\nlet f = t"), "test_called");
+}
+
+#[test]
+fn run_is_only_for_tests() {
+    assert_eq!(
+        first_error("print(run(\"a.check\").output)"),
+        "run_outside_test"
+    );
+    assert_eq!(
+        first_error("func f() { print(run(\"a.check\").output) }"),
+        "run_outside_test"
+    );
+}
+
+#[test]
+fn test_is_a_test_only_before_a_top_level_func() {
+    assert_eq!(output("let test = 4\nprint(test)"), "4");
+    assert_eq!(
+        first_error("class C {\n  test func t() { }\n}"),
+        "unexpected_token"
+    );
+    assert_eq!(
+        first_error("func f() {\n  test func t() { }\n}"),
+        "unexpected_token"
+    );
+}
+
+#[test]
+fn expect_needs_values_that_can_be_compared() {
+    assert_eq!(
+        first_error("shared class C(n: Int)\ntest func t() { expect(C(1), C(1)) }"),
+        "unmet_constraint"
+    );
 }

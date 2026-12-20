@@ -1,0 +1,124 @@
+test func calculator() {
+  let result = run("calculator/")
+  expect(result.error, None)
+  expect(result.output, """
+    5
+    -4
+    'x' isn't a number.
+    Unknown command 'mul'.
+    Type a command.
+    Ok(-3)
+    Err(UnknownCommand(name = "half"))
+    2
+    Some(7)
+    """)
+}
+
+test func genericContainers() {
+  let result = run("generic_containers/")
+  expect(result.error, None)
+  expect(result.output, """
+    Some("b")
+    2
+    [1 pts, 2 pts, 5 pts, 8 pts]
+    """)
+}
+
+test func helloWorld() {
+  let result = run("hello_world/")
+  expect(result.error, None)
+  expect(result.output, "Hello, World!")
+}
+
+test func helloWorldPlus() {
+  let result = run("hello_world_plus/", input = ["hello"])
+  expect(result.error, None)
+  expect(result.output, "Hello, World!")
+}
+
+test func namespaces() {
+  let result = run("namespaces/")
+  expect(result.error, None)
+  expect(result.output, """
+    (3, 4)
+    (0, 0)
+    art.Point(label = "origin", size = 1)
+    true
+    """)
+}
+
+test func packagedGame() {
+  let result = run("packaged_game/")
+  expect(result.error, None)
+  expect(result.output, """
+    Ana has 10 gold (game 1.0.0)
+    sword: false
+    apple: true
+    """)
+}
+
+test func privateImport() {
+  let result = run("private_import/")
+  expect(result.error, None)
+  expect(result.output, """
+    9
+    4
+    """)
+}
+
+test func scoreBoard() {
+  let result = run("score_board/")
+  expect(result.error, None)
+  expect(result.output, """
+    skipped cy x
+    skipped bo
+    ana
+    12
+    bo is close
+    gold silver bronze
+    """)
+}
+
+test func shapes() {
+  let result = run("shapes/")
+  expect(result.error, None)
+  expect(result.output, """
+    circle with area 3.0
+    rectangle with area 6.0
+    square with area 4.0
+    largest: rectangle with area 6.0
+    Some(circle with area 12.0)
+    """)
+}
+
+test func textAdventure() {
+  let result = run("text_adventure/", input = ["", "", "", "Azalea", ""])
+  expect(result.error, None)
+  expect(result.output, """
+    Welcome to Awakening Quest! Check's premier for-testing-purposes only text adventure.
+    I hope you have fun!
+    > You awaken on soft grass, the sound of rushing water filling your ears.
+    > Your eyes are too heavy to open, but you hear footsteps approach. Someone, probably a young woman based on the voice, speaks: "Ah, so you're awake? Good."
+    > Can you tell me your name?
+    > Name: Azalea? A strange name, but it will do.
+    > 
+    That's all for now!
+    """)
+}
+
+test func wordCount() {
+  let result = run("word_count/", input = ["the cat sat", "on the mat", "the end"])
+  expect(result.error, None)
+  expect(result.output, """
+    the: 3
+    cat: 1
+    sat: 1
+    on: 1
+    mat: 1
+    end: 1
+    6
+    3
+    ["the"]
+    Set([3, 2])
+    """)
+}

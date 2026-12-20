@@ -1,13 +1,15 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, BufReader, Cursor, IsTerminal};
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use check_core::copy::Text;
-use check_core::diag::{Code, Severity};
-use check_core::modules::entry_of;
-use check_core::{Files, Outcome, Report, check_program, run_program};
+use check_core::diag::Severity;
+use check_core::modules::{entry_of, is_entry_source};
+use check_core::{Files, Outcome, Report, TestReport, check_program, run_program, run_tests};
 
 mod lsp;
 
@@ -32,11 +34,11 @@ enum Backend {
 }
 
 impl Backend {
-    fn unsupported_marker(self) -> Option<&'static str> {
+    fn name(self) -> &'static str {
         match self {
-            Backend::Interpreter => None,
+            Backend::Interpreter => "interpreter",
             #[cfg(feature = "wasm")]
-            Backend::Wasm => Some("wasm_unsupported"),
+            Backend::Wasm => "wasm",
         }
     }
 }
@@ -44,10 +46,14 @@ impl Backend {
 fn dispatch(args: &[String]) -> ExitCode {
     match args {
         [cmd, flags @ ..] if cmd == "run" => run_command(flags),
-        [cmd, path] if cmd == "test" => test(Path::new(path), Backend::Interpreter),
+        [cmd, path] if cmd == "test" => test(Path::new(path), &[Backend::Interpreter]),
         #[cfg(feature = "wasm")]
         [cmd, flag, path] if cmd == "test" && flag == "--wasm" => {
-            test(Path::new(path), Backend::Wasm)
+            test(Path::new(path), &[Backend::Wasm])
+        }
+        #[cfg(feature = "wasm")]
+        [cmd, flag, path] if cmd == "test" && flag == "--all" => {
+            test(Path::new(path), &[Backend::Interpreter, Backend::Wasm])
         }
         [cmd, path, flags @ ..] if cmd == "tidy" => match tidy_options(flags) {
             Some((levels, dry_run)) => tidy(path, &levels, dry_run),
@@ -60,13 +66,13 @@ fn dispatch(args: &[String]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    let wasm = if cfg!(feature = "wasm") {
-        "[--wasm] "
+    let (wasm, backends) = if cfg!(feature = "wasm") {
+        ("[--wasm] ", "[--wasm | --all] ")
     } else {
-        ""
+        ("", "")
     };
     eprintln!(
-        "usage: check <path> | check run {wasm}[--seed <n>] <path> | check test {wasm}<folder> | check tidy <path> [--only style,error] [--dry-run] | check lsp"
+        "usage: check <path> | check run {wasm}[--seed <n>] <path> | check test {backends}<file or folder> | check tidy <path> [--only style,error] [--dry-run] | check lsp"
     );
     ExitCode::from(2)
 }
@@ -296,179 +302,190 @@ fn check(path: &str) -> ExitCode {
     }
 }
 
-fn test_file(dir: &Path) -> Result<PathBuf, String> {
-    if dir.join("package.con").exists() {
-        let dir = format!("{}/", dir.display());
-        return entry_of(&dir, &Disk)
-            .map(PathBuf::from)
-            .map_err(|code| code.message().to_string());
-    }
-    let checks: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "check"))
-        .collect();
-    match checks.as_slice() {
-        [one] => Ok(one.clone()),
-        _ if dir.join("main.check").exists() => Ok(dir.join("main.check")),
-        [] => Err("no .check file".to_string()),
-        _ => Err("several .check files and no main.check".to_string()),
-    }
+#[derive(Default)]
+struct Tally {
+    passed: usize,
+    failed: usize,
+    /// How many backends the tests run on.
+    backends: usize,
+    /// The test functions run so far on this backend, by file and name, so each runs once.
+    seen: HashSet<String>,
+    /// Each test's results so far, in the order the tests first ran.
+    results: Vec<TestResult>,
 }
 
-fn strip_final_break(text: &str) -> &str {
-    text.strip_suffix('\n').unwrap_or(text)
+struct TestResult {
+    name: String,
+    /// The backends the test failed on, each with what went wrong.
+    failures: Vec<(&'static str, String)>,
+    shown: bool,
 }
 
-enum Tested {
-    Passed,
-    Skipped(String),
-}
-
-const TEST_SEED: u64 = 0;
-
-fn run_test(dir: &Path, backend: Backend) -> Result<Tested, String> {
-    let file = test_file(dir)?;
-    let path = file.display().to_string();
-    let input = fs::read(dir.join("input.txt")).unwrap_or_default();
-    let (report, stdout) = match backend {
-        Backend::Interpreter => {
-            let mut reader = BufReader::new(Cursor::new(input));
-            let mut output = Vec::new();
-            let report = run_program(
-                &path,
-                &Disk,
-                true,
-                Some(TEST_SEED),
-                &mut reader,
-                &mut output,
-            );
-            (report, String::from_utf8_lossy(&output).to_string())
+impl Tally {
+    fn summary(&mut self) -> ExitCode {
+        for i in 0..self.results.len() {
+            self.show(i);
         }
-        #[cfg(feature = "wasm")]
-        Backend::Wasm => {
-            let input = check_wasm::MemoryInputPipe::new(input);
-            let output = check_wasm::MemoryOutputPipe::new(usize::MAX);
-            let report =
-                check_wasm::run_program(&path, &Disk, true, Some(TEST_SEED), input, output.clone());
-            (
-                report,
-                String::from_utf8_lossy(&output.contents()).to_string(),
-            )
+        println!("{} passed, {} failed", self.passed, self.failed);
+        if self.failed == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
         }
-    };
-    let first_error = report
-        .diagnostics
-        .iter()
-        .find(|d| d.severity == Severity::Error);
-    let marked = (backend.unsupported_marker()).is_some_and(|m| dir.join(m).exists());
-    let unsupported = first_error.filter(|d| d.code == Code::wasm_unsupported);
-    match (unsupported, marked) {
-        (Some(d), true) => return Ok(Tested::Skipped(d.render(&report.sources, false))),
-        (Some(d), false) => {
-            let note = "[a test without the wasm_unsupported marker reaches something unsupported]";
-            return Err(format!("{note}\n{}", d.render(&report.sources, false)));
-        }
-        (None, true) => {
-            let note = "[a test with the wasm_unsupported marker compiles, so the marker can go]";
-            return Err(note.to_string());
-        }
-        (None, false) => {}
     }
-    let first_error = first_error.map(|d| d.code.to_string());
-    let error_code = match report.outcome {
-        Outcome::Finished => None,
-        Outcome::Stopped => Some("try_stopped".to_string()),
-        Outcome::CheckFailed => first_error,
-        Outcome::Panicked(code) => Some(code.to_string()),
-    };
-    if let Ok(expected) = fs::read_to_string(dir.join("expected_error.txt")) {
-        let expected = expected.trim();
-        return match error_code {
-            Some(code) if code == expected => Ok(Tested::Passed),
-            Some(code) => Err(format!(
-                "expected error {expected}, got {code}\n{}",
-                render(&report, true, false)
-            )),
-            None => Err(format!("expected error {expected}, but it ran without one")),
+
+    /// Records a test's result on `backend`, and shows it once it has run on the last one.
+    fn record(&mut self, name: &str, backend: Backend, failure: Option<String>, last: bool) {
+        let i = match self.results.iter().position(|r| r.name == name) {
+            Some(i) => i,
+            None => {
+                self.results.push(TestResult {
+                    name: name.to_string(),
+                    failures: Vec::new(),
+                    shown: false,
+                });
+                self.results.len() - 1
+            }
         };
+        if let Some(failure) = failure {
+            self.results[i].failures.push((backend.name(), failure));
+        }
+        if last {
+            self.show(i);
+        }
     }
-    let mut problems = String::new();
-    if error_code.is_some() && !matches!(report.outcome, Outcome::Stopped) {
-        problems.push_str(&render(&report, true, false));
-    }
-    let expected =
-        fs::read_to_string(dir.join("expected.txt")).map_err(|e| format!("expected.txt: {e}"))?;
-    if strip_final_break(&expected) != strip_final_break(&stdout) {
-        problems.push_str(&diff(
-            strip_final_break(&expected),
-            strip_final_break(&stdout),
-        ));
-    }
-    if problems.is_empty() {
-        Ok(Tested::Passed)
-    } else {
-        Err(problems)
-    }
-}
 
-fn diff(expected: &str, actual: &str) -> String {
-    let exp: Vec<&str> = expected.split('\n').collect();
-    let act: Vec<&str> = actual.split('\n').collect();
-    let mut out = String::from("output differs (- expected, + actual):\n");
-    for i in 0..exp.len().max(act.len()) {
-        match (exp.get(i), act.get(i)) {
-            (Some(e), Some(a)) if e == a => out.push_str(&format!("  {e}\n")),
-            (e, a) => {
-                if let Some(e) = e {
-                    out.push_str(&format!("- {e}\n"));
-                }
-                if let Some(a) = a {
-                    out.push_str(&format!("+ {a}\n"));
-                }
+    fn show(&mut self, i: usize) {
+        let result = &mut self.results[i];
+        if result.shown {
+            return;
+        }
+        result.shown = true;
+        let name = &result.name;
+        let failures = &result.failures;
+        if failures.is_empty() {
+            self.passed += 1;
+            println!("ok    {name}");
+            return;
+        }
+        self.failed += 1;
+        if failures.len() == self.backends {
+            println!("FAIL  {name}");
+        } else {
+            let on: Vec<&str> = failures.iter().map(|(backend, _)| *backend).collect();
+            println!("FAIL  {name} ({})", on.join(", "));
+        }
+        if failures
+            .iter()
+            .all(|(_, problems)| *problems == failures[0].1)
+        {
+            println!("{}", failures[0].1);
+        } else {
+            for (backend, problems) in failures {
+                println!("{backend}:\n{problems}");
             }
         }
     }
-    out
+
+    /// Runs the test functions in `entry` and what it imports.
+    fn functions(
+        &mut self,
+        entry: &str,
+        files: Arc<dyn Files + Send + Sync>,
+        backend: Backend,
+        last: bool,
+    ) {
+        let report: TestReport = match backend {
+            Backend::Interpreter => run_tests(entry, &*files),
+            #[cfg(feature = "wasm")]
+            Backend::Wasm => check_wasm::run_tests(entry, files),
+        };
+        if (report.diagnostics.iter()).any(|d| d.severity == Severity::Error) {
+            let errors = report
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Error);
+            let rendered: String = errors.map(|d| d.render(&report.sources, false)).collect();
+            return self.record(entry, backend, Some(rendered), last);
+        }
+        for test in report.tests {
+            if !self.seen.insert(test.name.clone()) {
+                continue;
+            }
+            let failure = (test.failure).map(|failure| format!("{}{failure}", test.output));
+            self.record(&test.name, backend, failure, last);
+        }
+    }
 }
 
-fn test(root: &Path, backend: Backend) -> ExitCode {
-    let mut dirs: Vec<PathBuf> = match fs::read_dir(root) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect(),
+/// A made-up entry file beside a folder's files that imports the folder's unit, to run the
+/// tests in files no entry file imports.
+struct UnitEntry {
+    path: String,
+}
+
+impl Files for UnitEntry {
+    fn read(&self, path: &str) -> Option<String> {
+        if path == self.path {
+            Some("import private \"./\"\n".to_string())
+        } else {
+            Disk.read(path)
+        }
+    }
+
+    fn list(&self, dir: &str) -> Option<Vec<String>> {
+        Disk.list(dir)
+    }
+}
+
+/// Runs the test functions in a `.check` file, or in every `.check` file in a folder, on each
+/// backend.
+fn test(root: &Path, backends: &[Backend]) -> ExitCode {
+    let runs = match test_runs(root) {
+        Ok(runs) => runs,
         Err(e) => {
             eprintln!("{}: {e}", root.display());
             return ExitCode::FAILURE;
         }
     };
-    dirs.sort();
-    let (mut passed, mut failed, mut skipped) = (0, 0, 0);
-    for dir in &dirs {
-        let name = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        match run_test(dir, backend) {
-            Ok(Tested::Passed) => {
-                passed += 1;
-                println!("ok    {name}");
-            }
-            Ok(Tested::Skipped(note)) => {
-                skipped += 1;
-                println!("skip  {name}\n{note}");
-            }
-            Err(problems) => {
-                failed += 1;
-                println!("FAIL  {name}\n{problems}");
-            }
+    let mut tally = Tally {
+        backends: backends.len(),
+        ..Tally::default()
+    };
+    for (i, &backend) in backends.iter().enumerate() {
+        tally.seen.clear();
+        for (entry, files) in &runs {
+            tally.functions(entry, files.clone(), backend, i == backends.len() - 1);
         }
     }
-    println!("{passed} passed, {failed} failed, {skipped} skipped");
-    if failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    tally.summary()
+}
+
+type TestRun = (String, Arc<dyn Files + Send + Sync>);
+
+/// The entry files to run tests from, each with the files it reads.
+fn test_runs(root: &Path) -> std::io::Result<Vec<TestRun>> {
+    fs::metadata(root)?;
+    let root: PathBuf = root.components().collect();
+    if !root.is_dir() {
+        return Ok(vec![(root.display().to_string(), Arc::new(Disk))]);
     }
+    let mut paths: Vec<PathBuf> = (fs::read_dir(&root)?)
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    paths.sort();
+    let checks = paths
+        .iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "check"));
+    let (entries, unit): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        checks.partition(|p| fs::read_to_string(p).is_ok_and(|text| is_entry_source(&text)));
+    let mut runs: Vec<TestRun> = entries
+        .into_iter()
+        .map(|entry| (entry.display().to_string(), Arc::new(Disk) as _))
+        .collect();
+    if !unit.is_empty() {
+        let path = format!("{}/check-test.check", root.display());
+        runs.push((path.clone(), Arc::new(UnitEntry { path })));
+    }
+    Ok(runs)
 }

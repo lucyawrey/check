@@ -41,7 +41,7 @@ Run language tests:
 cargo run -q -p check-cli -- test silver_tests/
 ```
 
-`test --wasm` runs them through WebAssembly instead. A test whose folder has a `wasm_unsupported` file is skipped, since it uses something not compiled yet.
+`test --wasm` runs them through WebAssembly instead, and `test --all` runs them both ways.
 
 ## Install
 
@@ -71,11 +71,4 @@ For a dev build, set `check.serverPath` to `target/debug/check`'s full path.
 cargo test
 cargo clippy --all-targets
 cargo fmt --check
-```
-
-## Prepare Check Env
-
-```
-cargo install --path crates/check-cli
-scripts/install-editor.sh
 ```

@@ -46,6 +46,8 @@ pub struct FuncDecl {
     pub ret: Option<TypeExpr>,
     pub body: Option<Expr>,
     pub is_private: bool,
+    /// `test func`: run by `check test`, and never called.
+    pub is_test: bool,
 }
 
 #[derive(Debug, Clone)]

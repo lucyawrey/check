@@ -12,12 +12,28 @@ pub struct Io<'a> {
     pub input: &'a mut dyn BufRead,
     pub output: &'a mut dyn Write,
     pub random: &'a mut check_runtime::Random,
+    /// Runs a program for a test's `run`; `None` outside tests.
+    pub runner: Option<&'a mut Runner<'a>>,
+    /// The error code the last `run` stopped with.
+    pub run_error: &'a mut Option<String>,
 }
+
+/// From a program's path and input, what it printed, without its final line break, and the
+/// error code it stopped with.
+pub type Runner<'a> = dyn FnMut(&str, &str) -> (String, Option<String>) + 'a;
 
 pub type HostFn = fn(&mut Io, Vec<Value>, Span) -> Result<Value, Flow>;
 
 pub const FUNCTIONS: &[(&str, HostFn)] = &[
-    ("check.std.panic", stop),
+    ("check.std.panic", |_, a, span| {
+        stop(Code::panic_called, &a[0], span)
+    }),
+    ("check.std.assertFailed", |_, a, span| {
+        stop(Code::assert_failed, &a[0], span)
+    }),
+    ("check.std.expectFailed", |_, a, span| {
+        stop(Code::expect_failed, &a[0], span)
+    }),
     ("check.cli.input", input),
     ("check.cli.random", |io, a, span| match a[0] {
         Value::Range(lo, hi, inclusive) => match io.random.int(lo, hi, inclusive) {
@@ -28,6 +44,19 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
     }),
     ("check.cli.randomFloat", |io, _, _| {
         Ok(Value::Float(io.random.float()))
+    }),
+    ("check.cli.runProgram", |io, a, _| {
+        let runner = io
+            .runner
+            .as_mut()
+            .expect("the checker only allows `run` in tests");
+        let (output, error) = runner(text(&a[0]), text(&a[1]));
+        *io.run_error = error;
+        Ok(Value::Str(output.into()))
+    }),
+    ("check.cli.runError", |io, _, _| {
+        let error = io.run_error.take();
+        Ok(maybe(error.map(|e| Value::Str(e.into()))))
     }),
     ("String.upper", |_, a, _| {
         Ok(Value::Str(text(&a[0]).to_uppercase().into()))
@@ -202,13 +231,14 @@ fn maybe(v: Option<Value>) -> Value {
     v.map_or(Value::None, |v| Value::Some(Rc::new(v)))
 }
 
-fn stop(_: &mut Io, args: Vec<Value>, span: Span) -> Result<Value, Flow> {
-    let reason = match &args[0] {
+fn stop(code: Code, reason: &Value, span: Span) -> Result<Value, Flow> {
+    let reason = match reason {
         Value::Some(r) => Some(r.display()),
+        Value::Str(r) => Some(r.to_string()),
         _ => None,
     };
     Err(Flow::Panic(Panic {
-        code: Code::panic_called,
+        code,
         span,
         reason,
         stack: Vec::new(),
