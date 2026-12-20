@@ -174,6 +174,16 @@ pub fn run_test(
             Err(p)
         }
         Err(Flow::Stop(span, err)) => Ok(Some((span, err))),
+        Ok((value, _)) if !matches!(&info.types[&decl.id], Ty::Func(_, ret) if **ret == Ty::Void) =>
+        {
+            // A test that uses `try` fails when it ends with `None` or `Err`, as a `try` does.
+            interp.stop_depth = interp.frames.len();
+            match interp.unwrap_or_return(value, decl.span) {
+                Err(Flow::Stop(span, err)) => Ok(Some((span, err))),
+                Err(Flow::Panic(p)) => Err(p),
+                _ => Ok(None),
+            }
+        }
         _ => Ok(None),
     }
 }

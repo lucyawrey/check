@@ -196,12 +196,25 @@ fn lower_roots<'a>(
                 ExprKind::Seq(vec![expr(ty, at, ExprKind::Call(id, Vec::new()))]),
             )
         };
-        let body = vec![call(0, Ty::Void), call(id, *ret)];
+        let ran = match *ret {
+            Ty::Void => call(id, Ty::Void),
+            ret => {
+                // A test that uses `try` fails when it ends with `None` or `Err`, as a `try` does.
+                lowerer.in_main = true;
+                let ret = lowerer.supported(&ret, decl.span)?;
+                let value = expr(ret, at, ExprKind::Call(id, Vec::new()));
+                let checked = lowerer.unwrap_or_return(value, decl.span)?;
+                lowerer.in_main = false;
+                expr(Ty::Void, at, ExprKind::Seq(vec![checked]))
+            }
+        };
+        let body = vec![call(0, Ty::Void), ran];
+        let locals = std::mem::take(&mut lowerer.locals);
         test_ids.push(lowerer.new_func(Func {
             name: format!("test {key}"),
             params: 0,
             refs: Vec::new(),
-            locals: Vec::new(),
+            locals,
             ret: Ty::Void,
             body: expr(Ty::Void, at, ExprKind::Block(body)),
             captures: None,

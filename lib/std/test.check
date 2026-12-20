@@ -3,7 +3,11 @@ func assert(condition: Bool, reason: String? = None) {
 }
 
 func expect<T: Eq>(actual: T, expected: T) {
-  if actual != expected { expectFailed("{[expected]}\n{[actual]}") }
+  if actual != expected {
+    // panic_line uses the length to split the two values apart, since either can hold any text.
+    let wanted = "{[expected]}"
+    expectFailed("{wanted.length()}:{wanted}{[actual]}")
+  }
 }
 
 private external func assertFailed(reason: String?) -> Never

@@ -2561,6 +2561,10 @@ impl Checker<'_> {
                 self.error(Code::private_member, a.value.span);
             }
         }
+        let init = format!("{class}.init");
+        if self.funcs.contains_key(&init) {
+            self.note_use(&init, span);
+        }
         let ty = self.fresh_type(class);
         self.require_type_bounds(&ty, span);
         self.take_type_args_from_expected(&ty, class, expected);

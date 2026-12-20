@@ -4452,6 +4452,21 @@ fn a_failed_expect_on_text_with_line_breaks_shows_a_line_diff() {
 }
 
 #[test]
+fn a_failed_expect_keeps_values_with_line_breaks_apart() {
+    let results = failures(
+        "class Line: Printable {\n  let n: Int\n  func toString() -> String { \"{this.n}\\n:\" }\n}\n\
+         test func lines() { expect(Line(1), Line(2)) }",
+    );
+    let expected = format!(
+        "panic[expect_failed]: {}\n    {} 2\n:\n    {} 1\n:\n --> test.check:5:21\n",
+        Code::expect_failed.message(),
+        Text::label_expected.get(),
+        Text::label_actual.get()
+    );
+    assert_eq!(results[0].1.as_deref(), Some(expected.as_str()));
+}
+
+#[test]
 fn a_panic_in_a_called_function_fails_only_its_test() {
     let results = failures(
         "func split(n: Int) -> Int { 10 div n }\ntest func splits() { print(split(0)) }\ntest func runsAfter() { expect(1, 1) }",
@@ -4469,6 +4484,15 @@ fn a_panic_in_a_called_function_fails_only_its_test() {
 fn a_test_ending_on_a_failed_try_fails_where_it_stopped() {
     let results = failures("test func parses() {\n  let n = try Int.parse(\"x\")\n  print(n)\n}");
     let expected = format!("{} at test.check:2:11\n", Text::test_stopped.get());
+    assert_eq!(results[0].1.as_deref(), Some(expected.as_str()));
+}
+
+#[test]
+fn a_test_returning_none_fails_at_the_test() {
+    let results = failures(
+        "test func parses() {\n  let n = try Int.parse(\"1\")\n  if n == 1 { return None }\n}",
+    );
+    let expected = format!("{} at test.check:1:6\n", Text::test_stopped.get());
     assert_eq!(results[0].1.as_deref(), Some(expected.as_str()));
 }
 
@@ -4559,6 +4583,7 @@ fn a_test_using_top_level_variables_is_an_error() {
         "test func t() {\n  let f = func() => lives\n  expect(f(), 3)\n}",
         "func count(n: Int) -> Int { if n == 0 { lives } else { count(n - 1) } }\ntest func t() { expect(count(2), 3) }",
         "class P(name: String)\nimplement P {\n  func lives() -> Int { getLives() }\n}\ntest func t() { expect(P(\"a\").lives(), 3) }",
+        "class Q {\n  var n: Int\n  init { score += 1 }\n}\ntest func t() { let q = Q(1) }",
     ] {
         assert_eq!(
             first_error(&format!("{globals}{test}")),

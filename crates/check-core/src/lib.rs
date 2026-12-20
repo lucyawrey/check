@@ -327,14 +327,14 @@ fn stopped(message: &str, span: Span, err: Option<String>, sources: &Sources) ->
     format!("{message}{err} at {path}:{line}:{col}\n")
 }
 
-/// A panic's first line, with its reason. A failed `expect`'s reason is the two values as
-/// code, each in a one-item list, on two lines; they're shown on two labelled lines, or as a
-/// line diff when they're strings spanning several lines.
+/// A panic's first line, with its reason. A failed `expect`'s reason holds the two values as
+/// code, each in a one-item list (see `expect_values`); they're shown on two labelled lines, or
+/// as a line diff when they're strings spanning several lines.
 pub fn panic_line(code: Code, reason: Option<&str>) -> String {
     let message = code.message();
     let values = reason
         .filter(|_| code == Code::expect_failed)
-        .and_then(|r| r.split_once('\n'));
+        .and_then(expect_values);
     if let Some((expected, actual)) = values {
         let (expected, actual) = (unlist(expected), unlist(actual));
         let (label_expected, label_actual) = (Text::label_expected.get(), Text::label_actual.get());
@@ -352,6 +352,13 @@ pub fn panic_line(code: Code, reason: Option<&str>) -> String {
     }
     let reason = reason.map(|r| format!(": {r}")).unwrap_or_default();
     format!("panic[{code}]: {message}{reason}\n")
+}
+
+/// Splits a failed `expect`'s reason, `<length of expected>:<expected><actual>`, into its values.
+fn expect_values(reason: &str) -> Option<(&str, &str)> {
+    let (length, values) = reason.split_once(':')?;
+    let at = (values.char_indices().nth(length.parse().ok()?)).map_or(values.len(), |(i, _)| i);
+    Some(values.split_at(at))
 }
 
 fn unlist(value: &str) -> &str {

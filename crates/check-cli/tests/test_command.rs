@@ -76,9 +76,18 @@ fn all_shows_each_test_once_for_both_backends() {
             "test func passes() { expect(1, 1) }\ntest func fails() { expect(1, 2) }",
         )],
     );
-    let output = check_test(&["--all"], &dir.join("a.check"));
+    let file = dir.join("a.check");
+    let output = check_test(&["--all"], &file);
     assert!(!output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("ok    ") && stdout.contains("a.check fails\n"));
+    let results: Vec<&str> = (stdout.lines())
+        .filter(|l| l.starts_with("ok") || l.starts_with("FAIL"))
+        .collect();
+    let file = file.display();
+    let expected = [
+        format!("ok    {file} passes"),
+        format!("FAIL  {file} fails"),
+    ];
+    assert_eq!(results, expected);
     assert_eq!(last_line(&output), "1 passed, 1 failed");
 }
