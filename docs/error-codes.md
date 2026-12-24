@@ -31,7 +31,7 @@
 - `nested_named_function` a named function declared inside a function body
 - `type_mismatch` a type mismatch (the general one)
 - `type_needed` a type that can't be worked out and needs writing
-- `wrong_arguments` the wrong number of arguments, or one given twice
+- `wrong_arguments` the wrong number of arguments, one given twice, or one named that can only be given by position
 - `unknown_argument` a named argument, or a field in a data file, that matches no parameter or field
 - `unknown_method` a method that the type doesn't have
 - `not_callable` calling something that isn't a function

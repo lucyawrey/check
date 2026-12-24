@@ -402,7 +402,6 @@ fn a_call_missing_arguments_names_them() {
     );
 }
 
-/// The first error's fix, as the texts it inserts.
 #[test]
 fn a_wrong_argument_name_is_named_where_it_is() {
     for (call, code, name, at) in [
@@ -447,13 +446,13 @@ fn a_wrong_argument_name_is_named_where_it_is() {
 }
 
 #[test]
-fn naming_a_private_field_in_a_constructor_is_one_error() {
+fn naming_a_private_field_in_a_constructor_is_a_private_member_error() {
     assert_eq!(
         diagnostics(
-            "class Pet(name: String, private age: Int = 0)\nprint(Pet(\"a\", age = 1).name)",
+            "class Pet(name: String, private age: Int = 0)\nprint(Pet(\"a\", age = nope).name)",
             Severity::Error
         ),
-        ["private_member"]
+        ["private_member", "unknown_name"]
     );
 }
 
@@ -468,6 +467,7 @@ fn a_misspelled_argument_is_reported_apart_from_the_missing_one() {
     );
 }
 
+/// The first error's fix, as the texts it inserts.
 fn first_error_fix(src: &str) -> Vec<String> {
     let report = run_source(
         "test.check",

@@ -2568,21 +2568,14 @@ impl Checker<'_> {
         span: Span,
         expected: Option<&Ty>,
     ) -> Ty {
-        let (private, public): (Vec<&Arg>, Vec<&Arg>) = args.iter().partition(|a| {
+        let (private, args): (Vec<Arg>, Vec<Arg>) = args.iter().cloned().partition(|a| {
             (a.name.as_ref())
                 .is_some_and(|name| self.field(class, &[], name).is_some_and(|f| f.private))
         });
         for a in &private {
-            self.expr(&a.value, None);
             self.error(Code::private_member, a.value.span);
+            self.expr(&a.value, None);
         }
-        let without_private: Vec<Arg>;
-        let args = if private.is_empty() {
-            args
-        } else {
-            without_private = public.into_iter().cloned().collect();
-            &without_private
-        };
         let init = format!("{class}.init");
         if self.funcs.contains_key(&init) {
             self.note_use(&init, span);
@@ -2602,7 +2595,7 @@ impl Checker<'_> {
                 ..f.clone()
             })
             .collect();
-        self.match_args(&params, args, span);
+        self.match_args(&params, &args, span);
         self.info
             .resolved
             .insert(id, Resolved::Construct(class.to_string()));
@@ -4351,7 +4344,6 @@ impl Checker<'_> {
                     self.check_arg(source, &params[i].ty, params[i].is_ref, params[i].sharing);
                 }
                 _ => {
-                    self.skip_arg(source);
                     let code = if params.iter().any(|p| &p.name == arg_name) {
                         Code::wrong_arguments
                     } else {
@@ -4360,6 +4352,7 @@ impl Checker<'_> {
                     let mut d = Diagnostic::error(code, source.span());
                     d.detail = Some(arg_name.clone());
                     self.diags.push(d);
+                    self.skip_arg(source);
                 }
             }
         }
