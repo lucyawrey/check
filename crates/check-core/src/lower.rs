@@ -1476,6 +1476,14 @@ impl<'a> Lowerer<'a> {
             Ast::Float(x) => ExprKind::Float(*x),
             Ast::Bool(b) => ExprKind::Bool(*b),
             Ast::Char(c) => ExprKind::Char(*c),
+            Ast::Str(_) | Ast::Field(..)
+                if matches!(self.info.resolved.get(&e.id), Some(Resolved::Variant(..))) =>
+            {
+                let Some(Resolved::Variant(_, variant)) = self.info.resolved.get(&e.id) else {
+                    unreachable!("a variant");
+                };
+                self.variant(ty, variant, &[], e.span)?
+            }
             Ast::Str(segs) => match &segs[..] {
                 [] => ExprKind::Str(String::new()),
                 [StrSeg::Text(s)] => ExprKind::Str(s.clone()),
@@ -1611,14 +1619,6 @@ impl<'a> Lowerer<'a> {
                 }
                 fields.sort_by_key(|(at, _)| *at);
                 ExprKind::Record(fields.into_iter().map(|(_, f)| f).collect())
-            }
-            Ast::Field(..)
-                if matches!(self.info.resolved.get(&e.id), Some(Resolved::Variant(..))) =>
-            {
-                let Some(Resolved::Variant(_, variant)) = self.info.resolved.get(&e.id) else {
-                    unreachable!("a variant");
-                };
-                self.variant(ty, variant, &[], e.span)?
             }
             Ast::Field(base, name) => {
                 let base = self.expr(base)?;

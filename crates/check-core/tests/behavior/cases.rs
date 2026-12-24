@@ -402,6 +402,71 @@ fn a_call_missing_arguments_names_them() {
     );
 }
 
+#[test]
+fn a_wrong_argument_name_is_named_where_it_is() {
+    for (call, code, name, at) in [
+        ("greet(nam = \"a\")", "unknown_argument", "nam", "\"a\""),
+        (
+            "greet(\"a\", name = \"b\")",
+            "wrong_arguments",
+            "name",
+            "\"b\"",
+        ),
+        ("greet(\"a\", rest = 1)", "wrong_arguments", "rest", "1"),
+        (
+            "greet(...(name = \"a\", x = 1))",
+            "unknown_argument",
+            "x",
+            "...(name = \"a\", x = 1)",
+        ),
+        (
+            "Pet(name = \"a\", nam = \"b\")",
+            "unknown_argument",
+            "nam",
+            "\"b\"",
+        ),
+        ("Shape.Circle(1, r = 2)", "wrong_arguments", "r", "2"),
+        ("Shape.Circle(1, x = 2)", "unknown_argument", "x", "2"),
+    ] {
+        let src = format!(
+            "func greet(name: String, ...rest: List<Int>) {{ print(name) }}\n\
+             class Pet(name: String)\nenum Shape {{ Circle(r: Int) }}\nlet x = {call}"
+        );
+        let report = run_source(
+            "test.check",
+            &src,
+            &mut Cursor::new(Vec::new()),
+            &mut Vec::new(),
+        );
+        let d = report.diagnostics.first().expect("an error");
+        assert_eq!(d.code.to_string(), code, "{call}");
+        assert_eq!(d.detail.as_deref(), Some(name), "{call}");
+        assert_eq!(report.sources.text(d.span), at, "{call}");
+    }
+}
+
+#[test]
+fn naming_a_private_field_in_a_constructor_is_a_private_member_error() {
+    assert_eq!(
+        diagnostics(
+            "class Pet(name: String, private age: Int = 0)\nprint(Pet(\"a\", age = nope).name)",
+            Severity::Error
+        ),
+        ["private_member", "unknown_name"]
+    );
+}
+
+#[test]
+fn a_misspelled_argument_is_reported_apart_from_the_missing_one() {
+    assert_eq!(
+        diagnostics(
+            "class Pet(name: String)\nprint(Pet(nam = \"a\"))",
+            Severity::Error
+        ),
+        ["unknown_argument", "wrong_arguments"]
+    );
+}
+
 /// The first error's fix, as the texts it inserts.
 fn first_error_fix(src: &str) -> Vec<String> {
     let report = run_source(
@@ -1689,7 +1754,7 @@ fn manifests_are_checked_as_packages() {
     let code = ("game/a.check", "func f() -> Int { 1 }");
     for (manifest, expected) in [
         ("imports = 3", "type_mismatch"),
-        ("imprts = [\"x/\"]", "wrong_arguments"),
+        ("imprts = [\"x/\"]", "unknown_argument"),
         ("imports = [1]", "type_mismatch"),
     ] {
         let m = ("game/package.con", manifest);
@@ -4647,5 +4712,34 @@ fn expect_needs_values_that_can_be_compared() {
     assert_eq!(
         first_error("shared class C(n: Int)\ntest func t() { expect(C(1), C(1)) }"),
         "unmet_constraint"
+    );
+}
+
+#[test]
+fn a_string_in_a_data_file_names_an_enums_variant() {
+    let code = (
+        "game/level.check",
+        "enum Sky { Clear, Storm(wind: Int), Night }\n\
+         class Level(name: String, sky: Sky, next: Sky? = None, seen: Map<Sky, Int> = [=])\n\
+         func describe(sky: Sky) -> String {\n  match sky { Clear => \"clear\", Storm(w) => \"storm {w}\", Night => \"night\" }\n}",
+    );
+    let main = (
+        "main.check",
+        "import \"game/\"\nprint(level.name)\nprint(describe(level.sky))\nprint(level.next)\nprint(level.seen)",
+    );
+    let level =
+        "Level(name = \"Night\", sky = \"Night\", next = \"Clear\", seen = [\"Clear\" = 2])";
+    assert_eq!(
+        files_output(&[main, code, ("game/level.con", level)]),
+        "Night\nnight\nSome(Clear)\n[Clear = 2]"
+    );
+    assert_eq!(
+        files_error(&[main, code, ("game/level.conx", level)]),
+        "type_mismatch"
+    );
+    let in_code = "import \"game/\"\nprint(Level(name = \"One\", sky = \"Night\"))";
+    assert_eq!(
+        files_error(&[("main.check", in_code), code]),
+        "type_mismatch"
     );
 }

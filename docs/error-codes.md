@@ -31,7 +31,8 @@
 - `nested_named_function` a named function declared inside a function body
 - `type_mismatch` a type mismatch (the general one)
 - `type_needed` a type that can't be worked out and needs writing
-- `wrong_arguments` the wrong number of arguments, or an unknown named one
+- `wrong_arguments` the wrong number of arguments, one given twice, or one named that can only be given by position
+- `unknown_argument` a named argument, or a field in a data file, that matches no parameter or field
 - `unknown_method` a method that the type doesn't have
 - `not_callable` calling something that isn't a function
 - `invalid_operand_types` an operator used on types it doesn't work on (`"5" + 3`, `1 and 2`)
@@ -118,7 +119,7 @@
 - `bad_data_name` a data file whose name isn't a valid name, or is a keyword or reserved name (`class.con`, `Ok.con`)
 - `not_pure_data` a data file a host reads that isn't a data file, or that runs code (`.conx`, `.cmlx`) when read without a Check class
 - `json_syntax` a `.json` data file that isn't valid JSON
-- `unknown_variant` a JSON string or `type` key that names no variant of the expected enum
+- `unknown_variant` a string in a `.con`, `.cml` or `.json` file, or a JSON `type` key, that names no variant of the expected enum
 - `missing_tag` a JSON object read as an enum with no string `type` key
 - `data_folder` a folder of data files with no code, which will be one map once `Map` exists
 - `namespace_outside_package` a file's namespace that doesn't start with its package's
