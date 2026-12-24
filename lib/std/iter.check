@@ -18,9 +18,8 @@ private class ListIterator<T>(items: List<T>, var position: Int = 0)
 
 implement Iterator<T> for ListIterator<T> {
   func next() -> T? {
-    let item = this.items[this.position]
     this.position += 1
-    item
+    this.items[this.position - 1]
   }
 }
 
@@ -58,21 +57,29 @@ private class RangeIterator(var upcoming: Int?, last: Int)
 
 implement Iterator<Int> for RangeIterator {
   func next() -> Int? {
-    let item = try this.upcoming
-    this.upcoming = if item < this.last { Some(item + 1) } else { None }
-    Some(item)
+    match this.upcoming {
+      Some(item) {
+        this.upcoming = if item < this.last { Some(item + 1) } else { None }
+        Some(item)
+      }
+      None => None
+    }
   }
 }
 
 implement Iterable<Int> for Range {
-  private external func bounds() -> (start: Int, end: Int, inclusive: Bool)
+  private external func bounds() -> (Int, Int, Bool)
 
   func iterator() -> Iterator<Int> {
-    let bounds = this.bounds()
-    if bounds.start > bounds.end or (bounds.start == bounds.end and not bounds.inclusive) {
-      return RangeIterator(None, bounds.end)
+    match this.bounds() {
+      (start, end, inclusive) {
+        if start > end or (start == end and not inclusive) {
+          RangeIterator(None, end)
+        } else {
+          RangeIterator(Some(start), if inclusive { end } else { end - 1 })
+        }
+      }
     }
-    RangeIterator(Some(bounds.start), if bounds.inclusive { bounds.end } else { bounds.end - 1 })
   }
 
   func toList() -> List<Int> { this.step(1) }

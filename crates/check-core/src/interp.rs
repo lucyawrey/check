@@ -2211,10 +2211,7 @@ impl Interpreter<'_> {
                 let mut root = self.path(recv, &mut steps)?;
                 let this = deref(self.read_steps(&mut root, &steps)?);
                 let decl = self.find_method(&this, name);
-                if info.changes_this.contains(&decl.name) {
-                    return self.call_changing(&decl, args, span, this, (root, steps));
-                }
-                return self.call_named(&decl, args, span, Some(this));
+                return self.call_changing(&decl, args, span, this, (root, steps));
             }
             Some(Resolved::Dynamic { .. }) => {
                 let this = deref(self.expr(recv)?);

@@ -168,6 +168,9 @@ struct ConstEntry {
     state: FuncState,
 }
 
+/// A call's type argument and a bound it must meet, if any, checked once inference is done.
+type PendingBound = (Ty, Option<Ty>, Span);
+
 /// A name a pattern binds, where, its type and whether it's marked `var`.
 type Binding = (String, Span, Ty, bool);
 
@@ -340,9 +343,7 @@ pub struct Checker<'s> {
     bounds: HashMap<String, Vec<Ty>>,
     /// Each generic class's and enum's parameter bounds, checked where a value is made.
     type_bounds: HashMap<String, HashMap<String, Vec<Ty>>>,
-    /// A call's type arguments and a bound each must meet, if any, checked once inference
-    /// is done.
-    pending_bounds: Vec<(Ty, Option<Ty>, Span)>,
+    pending_bounds: Vec<PendingBound>,
     /// Where each type first names an interface, for errors about its implementation.
     impl_spans: HashMap<String, Span>,
     /// Parameter names an `implement` uses for its type's own (`U` for `T`).
@@ -1407,10 +1408,22 @@ impl Checker<'_> {
         ret
     }
 
+    fn take_first_inferred(&self, pending: &mut Vec<PendingBound>) -> Option<PendingBound> {
+        let inferred = |(ty, ..): &PendingBound| !matches!(self.subst.shallow(ty), Ty::Var(_));
+        let first = pending.iter().position(inferred).unwrap_or(0);
+        (first < pending.len()).then(|| pending.remove(first))
+    }
+
     /// Checks the bounds calls added since `from`, now that their types are known.
     fn check_bounds(&mut self, from: usize) {
         let mut reported = HashSet::new();
-        for (ty, bound, span) in self.pending_bounds.split_off(from) {
+        let (mut bounded, unbounded): (Vec<_>, Vec<_>) = (self.pending_bounds.split_off(from))
+            .into_iter()
+            .partition(|(_, bound, _)| bound.is_some());
+        let mut unbounded = unbounded.into_iter();
+        while let Some((ty, bound, span)) =
+            (self.take_first_inferred(&mut bounded)).or_else(|| unbounded.next())
+        {
             let ty = self.resolve(&ty);
             let is_key = bound == Some(Ty::named(KEY));
             if matches!(ty, Ty::Var(_)) {
@@ -4739,7 +4752,10 @@ impl Checker<'_> {
                 owners.push(tag.clone());
             }
         }
-        let keys: Vec<String> = self
+        let defaults = (owners.iter())
+            .filter_map(|t| self.info.aliases.get(&format!("{t}.{name}")))
+            .cloned();
+        let keys: BTreeSet<String> = self
             .funcs
             .keys()
             .filter(|k| {
@@ -4749,6 +4765,7 @@ impl Checker<'_> {
                 })
             })
             .cloned()
+            .chain(defaults)
             .collect();
         let mut writes = HashSet::new();
         for key in keys {

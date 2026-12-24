@@ -5001,6 +5001,7 @@ implement Iterable<Char> for String {
 }
 func collected<T>(xs: Iterable<T>) -> T[] { xs.toList() }
 func size<T, I: Iterable<T>>(xs: I) -> Int { xs.toList().length() }
+print(size(Bag([1, 2])) + size([\"a\"]) + size(['x' = 2]))
 print(Bag([1, 2]).toList().map(func(n) => n * 2))
 print(Indexed([\"a\", \"b\"]).toList())
 print(collected(Indexed([1.5])))
@@ -5010,7 +5011,7 @@ print(\"hey\".toList())
 print(collected(\"yo\"))";
     assert_eq!(
         iterates(src),
-        "[2, 4]\n[(0, \"a\"), (1, \"b\")]\n[(0, 1.5)]\n0x\nh\ni\n['h', 'e', 'y']\n['y', 'o']"
+        "4\n[2, 4]\n[(0, \"a\"), (1, \"b\")]\n[(0, 1.5)]\n0x\nh\ni\n['h', 'e', 'y']\n['y', 'o']"
     );
 }
 
@@ -5153,6 +5154,23 @@ if xs.contains(key) {
   }
 }";
     assert_eq!(first_error(clearing), "unhandled_maybe");
+    let clearing_default = "var xs = [\"a\" = 1]
+interface Clears: Iterator<Int> {
+  func next() -> Int? {
+    xs = [=]
+    Some(1)
+  }
+}
+class C(n: Int)
+implement Clears for C {}
+let it: Iterator<Int> = C(1)
+let key = \"a\"
+if xs.contains(key) {
+  for _ in it {
+    let n: Int = xs[key]
+  }
+}";
+    assert_eq!(first_error(clearing_default), "unhandled_maybe");
     let reading = "let limit = 2
 class Limited(var n: Int = 0)
 implement Iterator<Int> for Limited {
@@ -5181,6 +5199,31 @@ implement Iterator<Int> for Limited {
         failures(&format!("{reading}{unrelated}")),
         [("test.check t".to_string(), None)]
     );
+}
+
+#[test]
+fn a_next_that_replaces_the_iterator_it_was_called_on_panics() {
+    for class in ["class", "shared class"] {
+        let src = format!(
+            "{class} G(n: Int)
+implement Iterator<Int> for G {{
+  func next() -> Int? {{
+    it = G(this.n + 1)
+    Some(this.n)
+  }}
+}}
+var it: Iterator<Int> = G(1)
+it.next()"
+        );
+        panics_with(&src, "ref_changed_elsewhere");
+    }
+}
+
+#[test]
+fn std_names_dont_clash_with_a_programs_own() {
+    let src = "let item = 1\nlet start = 2\nlet bounds = 3\nprint(item + start + bounds)";
+    assert_eq!(output(src), "6");
+    assert_eq!(warnings(src), Vec::<String>::new());
 }
 
 #[test]
