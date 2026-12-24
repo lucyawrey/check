@@ -1,0 +1,79 @@
+interface Iterator<T> {
+  func next() -> T?
+}
+
+interface Iterable<T> {
+  func iterator() -> Iterator<T>
+
+  func toList() -> List<T> {
+    var out: List<T> = []
+    for item in this {
+      out.push(item)
+    }
+    out
+  }
+}
+
+private class ListIterator<T>(items: List<T>, var position: Int = 0)
+
+implement Iterator<T> for ListIterator<T> {
+  func next() -> T? {
+    let item = this.items[this.position]
+    this.position += 1
+    item
+  }
+}
+
+implement Iterable<T> for List<T> {
+  func iterator() -> Iterator<T> { ListIterator(this) }
+
+  func toList() -> List<T> { this }
+}
+
+implement Iterable<T> for Set<T> {
+  func iterator() -> Iterator<T> { ListIterator(this.toList()) }
+
+  func toList() -> List<T> {
+    var out: List<T> = []
+    for item in this {
+      out.push(item)
+    }
+    out
+  }
+}
+
+implement Iterable<(K, V)> for Map<K, V> {
+  func iterator() -> Iterator<(K, V)> { ListIterator(this.toList()) }
+
+  func toList() -> List<(K, V)> {
+    var out: List<(K, V)> = []
+    for item in this {
+      out.push(item)
+    }
+    out
+  }
+}
+
+private class RangeIterator(var upcoming: Int?, last: Int)
+
+implement Iterator<Int> for RangeIterator {
+  func next() -> Int? {
+    let item = try this.upcoming
+    this.upcoming = if item < this.last { Some(item + 1) } else { None }
+    Some(item)
+  }
+}
+
+implement Iterable<Int> for Range {
+  private external func bounds() -> (start: Int, end: Int, inclusive: Bool)
+
+  func iterator() -> Iterator<Int> {
+    let bounds = this.bounds()
+    if bounds.start > bounds.end or (bounds.start == bounds.end and not bounds.inclusive) {
+      return RangeIterator(None, bounds.end)
+    }
+    RangeIterator(Some(bounds.start), if bounds.inclusive { bounds.end } else { bounds.end - 1 })
+  }
+
+  func toList() -> List<Int> { this.step(1) }
+}

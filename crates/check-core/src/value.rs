@@ -267,7 +267,8 @@ impl Value {
             Value::SharedBox(_) => "Shared".into(),
             Value::Cell(v) => v.borrow().tag(),
             Value::Object(r) | Value::Variant(r) | Value::Record(r) => r.ty.clone(),
-            Value::Range(..) | Value::Func(_) | Value::Void => "".into(),
+            Value::Range(..) => "Range".into(),
+            Value::Func(_) | Value::Void => "".into(),
         }
     }
 

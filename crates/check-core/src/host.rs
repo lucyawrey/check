@@ -147,6 +147,13 @@ pub const FUNCTIONS: &[(&str, HostFn)] = &[
         }
         _ => Ok(Value::Void),
     }),
+    ("Range.bounds", |_, a, _| match a[0] {
+        Value::Range(start, end, inclusive) => Ok(Value::Record(Rc::new(Record::unnamed(
+            Some(["start".into(), "end".into(), "inclusive".into()].into()),
+            vec![Value::Int(start), Value::Int(end), Value::Bool(inclusive)],
+        )))),
+        _ => Ok(Value::Void),
+    }),
     ("Int.compare", compare),
     ("Float.compare", compare),
     ("String.compare", compare),

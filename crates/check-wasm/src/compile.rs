@@ -2242,6 +2242,15 @@ impl<'p> Gen<'p> {
                     .i64_reinterpret_f64()
                     .i64_eq();
             }
+            _ if is_ptr(ty) => {
+                let now = self.set_temp(ty);
+                self.f().local_get(now).local_get(before).i32_eq();
+                self.f().if_(BlockType::Result(ValType::I32)).i32_const(1);
+                self.f().else_().local_get(now).local_get(before);
+                self.eq_value(ty);
+                self.f().end();
+                self.free.push(now);
+            }
             _ => {
                 self.f().local_get(before);
                 self.eq_value(ty);

@@ -838,3 +838,47 @@ fn memory_stays_bounded_when_decoding_fails_partway() {
         "enum Shape {\n  Square\n  Circle(radius: Float)\n}\nclass Item(name: String, size: Int, shape: Shape = Shape.Square)\nfor i in 0..40000 {\n  let d = Json.parse(\"\\{\\\"a\\\": 1, \\\"b\\\": \\\"x\\\", \\\"c\\\": [1, \\\"y\\\"]}\").orPanic()\n  let a = d as? Map<String, Int>\n  let b = d as? (a: Int, b: Int)\n  let c = d.c as? Int[]\n  let e = d.c as? (Int, Int)\n  let f = d.c as? Set<Int>\n  let g = Json.parse(\"\\{\\\"name\\\": \\\"n\\\", \\\"size\\\": \\\"big\\\"}\").orPanic() as? Item\n  let h = Json.parse(\"\\{\\\"type\\\": \\\"Circle\\\", \\\"radius\\\": \\\"r\\\"}\").orPanic() as? Shape\n}\nprint(\"ok\")\n",
     );
 }
+
+#[test]
+fn memory_stays_bounded_with_iterators() {
+    stays_bounded(
+        "class Names(var left: Int, var last: String = \"\")
+implement Iterator<String> for Names {
+  func next() -> String? {
+    if this.left == 0 { return None }
+    this.left -= 1
+    this.last = \"name {this.left}\"
+    Some(this.last)
+  }
+}
+shared class Shouting(var inner: Iterator<String>)
+implement Iterator<String> for Shouting {
+  func next() -> String? { Some((try this.inner.next()).upper()) }
+}
+class Shelf(books: String[])
+implement Iterable<String> for Shelf {
+  func iterator() -> Iterator<String> { this.books.iterator() }
+}
+func longest<I: Iterable<String>>(names: I) -> String {
+  var best = \"\"
+  for name in names { if name.length() > best.length() { best = name } }
+  best
+}
+var held: Iterator<String> = Names(1000000)
+func round(n: Int) {
+  for name in Names(3) { if name == \"name 1\" { continue } }
+  for name in Shouting(Names(3)) { if name == \"NAME 1\" { break } }
+  for (key, value) in longest(Shelf([\"a{n}\", \"b\"])).chars().enumerate() { let both = \"{key}{value}\" }
+  let shelf: Iterable<String> = Shelf([\"x{n}\", \"y{n}\"])
+  for book in shelf { if book == \"y3\" { return } }
+  let words = shelf.toList()
+  longest(Set([\"s{n}\"]))
+  let ages: Iterable<(String, Int)> = [\"k{n}\" = n]
+  for (name, _) in ages { let copy = name }
+  for i in (0..3).iterator() { let text = \"{i}\" }
+  let first = held.next()
+}
+for n in 0..3000 { round(n) }
+print(held)",
+    );
+}

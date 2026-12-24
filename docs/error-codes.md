@@ -46,7 +46,7 @@
 - `negative_literal_exponent` a negative literal exponent on an `Int` (`2 ** -1`)
 - `unhandled_maybe` a `T?` used where a `T` is needed
 - `doubled_maybe` a `T?` body in an `if` without `else` or a value loop, where a plain `T?` is expected
-- `not_iterable` `for` over something that isn't a list or range
+- `not_iterable` `for` over something that isn't a list, range, map or set, and doesn't implement `Iterator` or `Iterable`
 - `try_outside_failable` `try` in a function that returns neither a `Maybe` nor a `Result` (added by the agent while building, 2026-11-14)
 - `try_result_in_maybe` `try` on a `Result` in a function returning a `Maybe` (suggests `try x.ok()`)
 - `try_maybe_in_result` `try` on a `Maybe` in a function returning a `Result` (suggests `try x.orErr(...)`)
@@ -107,7 +107,7 @@
 - `unmet_constraint` a type argument that doesn't implement the interfaces its parameter needs (`<T: Shape>`)
 - `missing_implementation` a type missing a method or field an interface it implements requires
 - `wrong_implementation` a method whose parameter or return types don't match its interface's
-- `interface_changes_this` a value type's implementation of an interface method that changes `this` (use a `shared class`)
+- `interface_changes_this` a value type's implementation of an interface method, or an interface default it takes, that changes `this` (use a `shared class`); only the standard library's `Iterator.next()` may
 - `conflicting_defaults` two interfaces with defaults for the same method, which the type doesn't override
 - `field_requirement_needs_class` an interface that requires fields, implemented by an enum or built-in type
 - `implement_for_specific_arguments` an interface implemented for some of a generic type's arguments (`implement Shape for Box<Int>`), since they're erased at run time

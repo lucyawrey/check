@@ -25,7 +25,15 @@ pub enum Resolved {
     Static(String),
     Method(String),
     /// A method found at run time from the receiver's type, for interface and `T` receivers.
-    Dynamic(String),
+    Dynamic {
+        interface_method: String,
+        advances_iterator: bool,
+    },
+}
+
+pub struct IteratorLoop {
+    pub item: Ty,
+    pub over_iterable: bool,
 }
 
 #[derive(Default)]
@@ -45,8 +53,9 @@ pub struct Info {
     pub variant_patterns: HashSet<NodeId>,
     /// `Circle.describe` to the interface default it runs, `Shape.describe`.
     pub aliases: HashMap<String, String>,
-    /// Each type's interfaces, their parents included.
-    pub implements: HashMap<String, HashSet<String>>,
+    /// Each type's interfaces, their parents included, with their type arguments in terms of
+    /// the type's own parameters.
+    pub implements: HashMap<String, HashMap<String, Vec<Ty>>>,
     /// Each `ref` binding, by its target, and how many statements after it its last use is.
     pub ref_ends: HashMap<NodeId, usize>,
     /// Methods whose body changes `this`, so calls write it back.
@@ -62,6 +71,7 @@ pub struct Info {
     pub single_field_tags: HashSet<NodeId>,
     pub json_maps: HashSet<NodeId>,
     pub type_args: HashMap<NodeId, HashMap<String, Ty>>,
+    pub iterator_loops: HashMap<NodeId, IteratorLoop>,
 }
 
 #[derive(Clone)]
@@ -161,9 +171,12 @@ struct ConstEntry {
 /// A name a pattern binds, where, its type and whether it's marked `var`.
 type Binding = (String, Span, Ty, bool);
 
-/// A type's own method key, with each interface's signature for it and what that
-/// interface's parameters stand for.
-type OwnMethod = (String, Vec<(Sig, HashMap<String, Ty>)>);
+struct OwnMethod {
+    key: String,
+    /// Each interface's signature for it and what that interface's parameters stand for.
+    wants: Vec<(Sig, HashMap<String, Ty>)>,
+    only_for_iterator: bool,
+}
 
 enum ArgSource<'a> {
     Expr(&'a Expr),
@@ -371,6 +384,8 @@ pub const DYN: &str = "check.std.Dyn";
 pub(crate) const PARSE_ERROR: &str = "check.std.ParseError";
 pub(crate) const SHAPE_ERROR: &str = "check.std.ShapeError";
 const COMPARABLE: &str = "check.std.Comparable";
+pub(crate) const ITERATOR: &str = "check.std.Iterator";
+const ITERABLE: &str = "check.std.Iterable";
 
 pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Vec<Diagnostic>) {
     let mut checker = Checker {
@@ -442,6 +457,9 @@ pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Ve
         .flat_map(|m| m.values_mut())
     {
         *ty = checker.subst.resolve(ty);
+    }
+    for looped in checker.info.iterator_loops.values_mut() {
+        looped.item = checker.subst.resolve(&looped.item);
     }
     for c in checker.info.coercions.values_mut() {
         if let Some(ty) = &mut c.to_interface {
@@ -645,7 +663,7 @@ impl Checker<'_> {
 
     /// What each of type `name`'s parameters stands for in `args`.
     fn args_map(&self, name: &str, args: &[Ty]) -> HashMap<String, Ty> {
-        let params = self.generics.get(name).cloned().unwrap_or_default();
+        let params = self.type_params_of(name);
         params.into_iter().zip(args.iter().cloned()).collect()
     }
 
@@ -1568,11 +1586,13 @@ impl Checker<'_> {
             };
             let span = self.impl_spans[&owner];
             let all = self.interfaces_of(&this);
-            let mut tags = HashSet::new();
+            let mut type_args = HashMap::new();
             let mut methods: Vec<String> = Vec::new();
             for i in &all {
                 let Ty::Named(name, args) = i else { continue };
-                tags.insert(name.clone());
+                type_args
+                    .entry(name.clone())
+                    .or_insert_with(|| args.clone());
                 let def = &self.interfaces[name];
                 let map = interface_map(def, args.clone(), &this);
                 let fields: Vec<(String, Ty, bool)> = def
@@ -1617,8 +1637,11 @@ impl Checker<'_> {
                     }
                 }
                 if own {
-                    let wants = versions.into_iter().map(|v| (v.1, v.3)).collect();
-                    own_methods.push((key, wants));
+                    own_methods.push(OwnMethod {
+                        key,
+                        only_for_iterator: versions.iter().all(|v| v.0 == ITERATOR),
+                        wants: versions.into_iter().map(|v| (v.1, v.3)).collect(),
+                    });
                     continue;
                 }
                 // A default overridden by a more specific interface's default doesn't count.
@@ -1652,13 +1675,14 @@ impl Checker<'_> {
                     }
                 }
             }
-            self.info.implements.insert(owner, tags);
+            self.info.implements.insert(owner, type_args);
         }
         own_methods
     }
 
     /// Methods that change `this` through a call to one still being checked, and the rule that
-    /// interface methods never change it (generic calls on a `let` rely on it).
+    /// interface methods never change it (generic calls on a `let` rely on it), except for
+    /// `Iterator.next()`.
     fn report_changes(&mut self, interface_methods: Vec<String>) {
         for (key, code, span) in std::mem::take(&mut self.calls_awaiting_changes) {
             if self.funcs[&key].changes_this {
@@ -1670,17 +1694,42 @@ impl Checker<'_> {
                 self.error(Code::interface_changes_this, self.funcs[&key].decl.span);
             }
         }
-        self.info.changes_this = (self.funcs.iter())
-            .filter(|(_, f)| f.changes_this)
-            .map(|(k, _)| k.clone())
+        let takes_changing_default: BTreeSet<String> = (self.info.aliases.iter())
+            .filter(|(_, default)| self.funcs[*default].changes_this)
+            .filter_map(|(key, _)| Some(key.rsplit_once('.')?.0.to_string()))
+            .filter(|owner| !self.class(owner).is_some_and(|c| c.is_shared))
             .collect();
+        for owner in takes_changing_default {
+            self.error(Code::interface_changes_this, self.impl_spans[&owner]);
+        }
+        self.info.changes_this = (self.funcs.keys())
+            .filter(|key| self.writes_back_this(key))
+            .cloned()
+            .collect();
+    }
+
+    fn writes_back_this(&self, key: &str) -> bool {
+        let f = &self.funcs[key];
+        let only_shared_classes_take_it = self.is_interface_default(f);
+        f.changes_this && !only_shared_classes_take_it
+    }
+
+    fn is_interface_default(&self, f: &FuncEntry) -> bool {
+        (f.owner.as_ref()).is_some_and(|owner| self.interfaces.contains_key(owner))
     }
 
     /// Checks a type's own methods against the signatures its interfaces declare.
     fn check_signatures(&mut self, own_methods: Vec<OwnMethod>) -> Vec<String> {
         let mut keys = Vec::new();
-        for (key, wants) in own_methods {
-            keys.push(key.clone());
+        for OwnMethod {
+            key,
+            wants,
+            only_for_iterator,
+        } in own_methods
+        {
+            if !only_for_iterator {
+                keys.push(key.clone());
+            }
             let span = self.funcs[&key].decl.span;
             let Some(sig) = self.ensure_checked(&key, span) else {
                 continue;
@@ -2376,12 +2425,23 @@ impl Checker<'_> {
     fn changing_method(&mut self, ty: &Ty, name: &str) -> bool {
         let ty = self.subst.shallow(ty);
         let Some(tag) = self.tag(&ty) else {
-            return false;
+            return self.advances_iterator(&ty, name);
         };
         let key = self.method_key(&tag, name, &ty);
         self.funcs.get(&key).is_some_and(|f| f.this.is_some())
             && self.ensure_checked(&key, Span::default()).is_some()
-            && self.funcs[&key].changes_this
+            && self.writes_back_this(&key)
+    }
+
+    fn advances_iterator(&self, ty: &Ty, name: &str) -> bool {
+        name == "next" && self.type_args_for(ty, ITERATOR).is_some()
+    }
+
+    fn type_args_for(&self, ty: &Ty, interface: &str) -> Option<Vec<Ty>> {
+        (self.interfaces_of(ty).into_iter()).find_map(|i| match i {
+            Ty::Named(name, args) if name == interface => Some(args),
+            _ => None,
+        })
     }
 
     /// A receiver its call changes, already checked as an expression, must be a place.
@@ -4279,7 +4339,7 @@ impl Checker<'_> {
     }
 
     /// A method an interface, or a `T`'s bounds, declare: where to find it and its signature.
-    fn interface_method(&self, ty: &Ty, name: &str) -> Option<Sig> {
+    fn interface_method(&self, ty: &Ty, name: &str) -> Option<(String, Sig)> {
         self.interfaces_of(ty).into_iter().find_map(|i| {
             let Ty::Named(iface, args) = i else {
                 return None;
@@ -4287,7 +4347,7 @@ impl Checker<'_> {
             let def = &self.interfaces[&iface];
             let map = interface_map(def, args, ty);
             let (_, sig, _) = def.methods.iter().find(|m| m.0 == name)?;
-            Some(Sig {
+            let sig = Sig {
                 params: sig
                     .params
                     .iter()
@@ -4297,7 +4357,8 @@ impl Checker<'_> {
                     })
                     .collect(),
                 ret: sig.ret.as_ref().map(|r| r.substitute(&map)),
-            })
+            };
+            Some((format!("{iface}.{name}"), sig))
         })
     }
 
@@ -4415,15 +4476,23 @@ impl Checker<'_> {
             recv_ty = self.subst.shallow(&inner);
         }
         if self.is_interface(&recv_ty) || matches!(recv_ty, Ty::Param(_)) {
-            let Some(sig) = self.interface_method(&recv_ty, name) else {
+            let Some((interface_method, sig)) = self.interface_method(&recv_ty, name) else {
                 return self.unknown_method(args, span);
             };
             self.match_args(&sig.params, args, span);
             let writes = self.implementations_writes(&recv_ty, name, span);
             self.note_writes(writes);
-            self.info
-                .resolved
-                .insert(id, Resolved::Dynamic(name.to_string()));
+            let advances_iterator = self.advances_iterator(&recv_ty, name);
+            if advances_iterator && !boxed {
+                self.changed_receiver(recv, Code::changes_let);
+            }
+            (self.info.resolved).insert(
+                id,
+                Resolved::Dynamic {
+                    interface_method,
+                    advances_iterator,
+                },
+            );
             return sig.ret.unwrap_or(Ty::Void);
         }
         if let Some(tag) = self.tag(&recv_ty) {
@@ -4435,11 +4504,12 @@ impl Checker<'_> {
                 }
                 let ret = self.call_entry(id, &key, Some(&recv_ty), args, span);
                 let f = &self.funcs[&key];
+                let through_shared = boxed || self.is_interface_default(f);
                 if f.changes_this {
-                    if !boxed {
+                    if !through_shared {
                         self.changed_receiver(recv, Code::changes_let);
                     }
-                } else if f.state == FuncState::InProgress && !boxed {
+                } else if f.state == FuncState::InProgress && !through_shared {
                     let before = self.diags.len();
                     let (_, err, through, _) = self.place_parts(recv);
                     self.diags.truncate(before);
@@ -4687,6 +4757,23 @@ impl Checker<'_> {
             writes.extend(self.funcs[&key].writes_globals.iter().cloned());
         }
         writes
+    }
+
+    fn note_implicit_call(&mut self, recv: &Ty, name: &str, span: Span) {
+        let recv = self.subst.shallow(recv);
+        let writes = match self.tag(&recv) {
+            Some(tag) => {
+                let key = self.method_key(&tag, name, &recv);
+                if !self.funcs.contains_key(&key) {
+                    return;
+                }
+                self.note_use(&key, span);
+                self.ensure_checked(&key, span);
+                self.funcs[&key].writes_globals.clone()
+            }
+            None => self.implementations_writes(&recv, name, span),
+        };
+        self.note_writes(writes);
     }
 
     fn note_value_writes(&mut self, e: &Expr) {
@@ -5622,7 +5709,10 @@ impl Checker<'_> {
 
     fn changes_receiver(&self, id: NodeId, method: &str) -> bool {
         match self.info.resolved.get(&id) {
-            Some(Resolved::Method(key)) => self.funcs.get(key).is_some_and(|f| f.changes_this),
+            Some(Resolved::Method(key)) => self.writes_back_this(key),
+            Some(Resolved::Dynamic {
+                advances_iterator, ..
+            }) => *advances_iterator,
             _ => MUTATING.contains(&method),
         }
     }
@@ -5696,15 +5786,44 @@ impl Checker<'_> {
         ty
     }
 
+    fn iterator_loop(&self, ty: &Ty) -> Option<IteratorLoop> {
+        let item_of = |interface| Some(self.type_args_for(ty, interface)?.remove(0));
+        match item_of(ITERATOR) {
+            Some(item) => Some(IteratorLoop {
+                item,
+                over_iterable: false,
+            }),
+            None => Some(IteratorLoop {
+                item: item_of(ITERABLE)?,
+                over_iterable: true,
+            }),
+        }
+    }
+
     fn for_loop(&mut self, id: NodeId, pattern: &Pattern, iter: &Expr, body: &Expr) -> Ty {
         let it = self.expr(iter, None);
+        let mut iterator = None;
         let elem = match self.subst.shallow(&it) {
             Ty::Range => Ty::Int,
             Ty::List(e) => *e,
             Ty::Named(n, a) if n == MAP => Ty::Record(Vec::new(), a),
             Ty::Named(n, mut a) if n == SET => a.remove(0),
             Ty::Error => Ty::Error,
-            _ => self.error(Code::not_iterable, iter.span),
+            ty => match self.iterator_loop(&ty) {
+                Some(looped) => {
+                    let item = looped.item.clone();
+                    iterator = Some(match looped.over_iterable {
+                        true => {
+                            self.note_implicit_call(&ty, "iterator", iter.span);
+                            Ty::Named(ITERATOR.to_string(), vec![item.clone()])
+                        }
+                        false => ty,
+                    });
+                    self.info.iterator_loops.insert(id, looped);
+                    item
+                }
+                None => self.error(Code::not_iterable, iter.span),
+            },
         };
         let mut binds = Vec::new();
         self.pattern(pattern, &elem, &mut binds);
@@ -5720,6 +5839,9 @@ impl Checker<'_> {
         }
         self.push_bindings(binds);
         self.push_loop(LoopKind::Valued, body);
+        if let Some(iterator) = iterator {
+            self.note_implicit_call(&iterator, "next", iter.span);
+        }
         let ty = self.valued_loop(id, body);
         self.finish_scope();
         if narrowed_list.is_some() {
