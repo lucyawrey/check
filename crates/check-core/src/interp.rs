@@ -1543,6 +1543,14 @@ impl Interpreter<'_> {
                 }
                 Ok(Value::Void)
             }
+            ExprKind::Record(args) if self.info.json_maps.contains(&expr.id) => {
+                let mut entries = IndexMap::with_capacity(args.len());
+                for arg in args {
+                    let key = arg.name.as_deref().expect("a JSON key");
+                    entries.insert(Value::Str(key.into()), self.expr(&arg.value)?);
+                }
+                Ok(Value::Map(Rc::new(entries)))
+            }
             ExprKind::Record(args) => match args.first().map(|a| &a.value.kind) {
                 Some(ExprKind::Spread(original)) => {
                     self.copy_with_changes(original, &args[1..], expr.span)

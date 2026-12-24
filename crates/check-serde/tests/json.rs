@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use check_core::modules::MemFiles;
 use check_serde::{Error, from_str};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 const SCHEMA: &str = "namespace place
 
@@ -31,6 +32,14 @@ class Place {
   let count: Int = 0
   var greeting = \"\"
   init { this.greeting = \"Hi {this.name}\" }
+}
+
+class Tables {
+  let ages: Map<String, Int> = [=]
+  let spawns: Map<String, Spawn> = [=]
+  let skies: Map<String, Sky> = [=]
+  let notes: Map<String, String>? = None
+  let byId: Map<Int, String> = [=]
 }
 ";
 
@@ -65,16 +74,29 @@ struct Place {
     greeting: String,
 }
 
-fn read(path: &str, text: &str) -> Result<Place, Error> {
+#[derive(Deserialize, Debug)]
+struct Tables {
+    ages: serde_json::Map<String, serde_json::Value>,
+    spawns: HashMap<String, Spawn>,
+    skies: HashMap<String, Sky>,
+    notes: Option<HashMap<String, String>>,
+}
+
+fn read_as<T: DeserializeOwned>(path: &str, text: &str, ty: &str) -> Result<T, Error> {
     let files = HashMap::from([("place/place.check".to_string(), SCHEMA.to_string())]);
-    from_str(
-        &MemFiles(files),
-        "place/",
-        "place",
-        path,
-        text,
-        "place.Place",
-    )
+    from_str(&MemFiles(files), "place/", "place", path, text, ty)
+}
+
+fn read(path: &str, text: &str) -> Result<Place, Error> {
+    read_as(path, text, "place.Place")
+}
+
+fn tables(text: &str) -> Tables {
+    read_as("tables.json", text, "place.Tables").unwrap()
+}
+
+fn tables_error(text: &str, code: &str) -> String {
+    rendered(read_as::<Tables>("tables.json", text, "place.Tables"), code)
 }
 
 fn place(fields: &str) -> Place {
@@ -83,7 +105,11 @@ fn place(fields: &str) -> Place {
 }
 
 fn check_error(text: &str, code: &str) -> String {
-    match read("place.json", text) {
+    rendered(read("place.json", text), code)
+}
+
+fn rendered<T>(result: Result<T, Error>, code: &str) -> String {
+    match result {
         Err(e @ Error::Check { .. }) => {
             let error = e.to_string();
             assert!(error.starts_with(&format!("error[{code}]")), "{error}");
@@ -150,11 +176,11 @@ fn a_type_error_names_the_values_path() {
 
 #[test]
 fn unknown_names_and_variants_are_errors() {
-    let error = field_error(", \"colour\": 1", "wrong_arguments");
+    let error = field_error(", \"colour\": 1", "unknown_argument");
     assert!(error.contains("--> place.json: colour\n"), "{error}");
     let error = field_error(
         ", \"spawn\": {\"center\": [0, 1, 0], \"bad\": 1}",
-        "wrong_arguments",
+        "unknown_argument",
     );
     assert!(error.contains("--> place.json: spawn.bad\n"), "{error}");
     let error = field_error(", \"sky\": \"Night\"", "unknown_variant");
@@ -203,4 +229,36 @@ fn a_bare_none_in_a_con_file_is_the_expected_enums_variant() {
     )
     .unwrap();
     assert_eq!(p.sky, Sky::None);
+}
+
+#[test]
+fn an_object_fills_a_map_with_string_keys() {
+    let t = tables(
+        "{\"ages\": {\"zed\": 3, \"type\": 4, \"ana\": 5},
+          \"spawns\": {\"start\": {\"center\": [0, 1, 0]}},
+          \"skies\": {\"day\": \"Gradient\"},
+          \"notes\": {\"a\": \"b\"}}",
+    );
+    assert_eq!(t.ages.keys().collect::<Vec<_>>(), ["zed", "type", "ana"]);
+    assert_eq!(t.ages["ana"], 5);
+    assert_eq!(t.spawns["start"].center, (0.0, 1.0, 0.0));
+    assert_eq!(t.skies["day"], Sky::Gradient);
+    assert_eq!(t.notes.unwrap()["a"], "b");
+    let empty = tables("{\"ages\": {}, \"notes\": {}}");
+    assert!(empty.ages.is_empty());
+    assert_eq!(empty.notes, Some(HashMap::new()));
+}
+
+#[test]
+fn a_wrong_value_in_a_map_names_its_path() {
+    let error = tables_error("{\"ages\": {\"x\": \"one\"}}", "type_mismatch");
+    assert!(error.contains("--> tables.json: ages.x\n"), "{error}");
+    let error = tables_error("{\"skies\": {\"x\": \"Night\"}}", "unknown_variant");
+    assert!(error.contains("--> tables.json: skies.x\n"), "{error}");
+}
+
+#[test]
+fn an_object_doesnt_fill_a_map_with_other_keys() {
+    tables_error("{\"byId\": {\"1\": \"a\"}}", "type_mismatch");
+    tables_error("{\"byId\": {}}", "type_mismatch");
 }

@@ -26,6 +26,9 @@ class Place {
   let size: (Int, Int) = (1, 1)
   let tags: Set<String> = Set([])
   let scores: Map<String, Int> = [=]
+  let next: Kind? = None
+  let past: Kind[] = []
+  let extra: Dyn? = None
   var greeting = \"\"
   init { this.greeting = \"Welcome to {this.title}\" }
 }
@@ -268,4 +271,69 @@ fn a_panic_in_init_is_a_check_error() {
         Err(e @ Error::Check { .. }) => assert!(e.to_string().contains("panic_called"), "{e}"),
         _ => panic!("expected a check error"),
     }
+}
+
+#[test]
+fn a_string_names_an_enums_variant() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    enum Extra {
+        String(String),
+    }
+    #[derive(Deserialize)]
+    struct Place {
+        title: String,
+        kind: Kind,
+        next: Option<Kind>,
+        past: Vec<Kind>,
+        extra: Option<Extra>,
+    }
+    let text = "title = \"Gallery\"
+kind = \"Gallery\"
+next = \"Gallery\"
+past = [\"Gallery\", Link(\"a\"), Gallery]
+extra = \"Gallery\"";
+    let place: Place = read("place.con", text, "place.Place").unwrap();
+    assert_eq!(place.title, "Gallery");
+    assert_eq!(place.kind, Kind::Gallery);
+    assert_eq!(place.next, Some(Kind::Gallery));
+    assert_eq!(
+        place.past,
+        [Kind::Gallery, Kind::Link("a".into()), Kind::Gallery]
+    );
+    assert_eq!(place.extra, Some(Extra::String("Gallery".into())));
+    let place: Place = read(
+        "place.con",
+        "title = \"T\"\nnext = Some(\"Gallery\")",
+        "place.Place",
+    )
+    .unwrap();
+    assert_eq!(place.next, Some(Kind::Gallery));
+}
+
+#[test]
+fn a_string_that_names_no_plain_variant_is_an_error() {
+    for (kind, code) in [
+        ("Museum", "unknown_variant"),
+        ("gallery", "unknown_variant"),
+        ("", "unknown_variant"),
+        ("Link", "wrong_arguments"),
+    ] {
+        let text = format!("title = \"T\"\nkind = \"{kind}\"");
+        let error = check_error("place.con", &text, code);
+        assert!(error.contains("--> place.con:2:8"), "{error}");
+    }
+}
+
+#[test]
+fn a_misspelled_field_is_named_where_it_is() {
+    let error = check_error(
+        "place.con",
+        "title = \"T\"\nportals = [(address = \"a\", lable = \"b\")]",
+        "unknown_argument",
+    );
+    assert!(
+        error.lines().next().unwrap().ends_with(": lable"),
+        "{error}"
+    );
+    assert!(error.contains("--> place.con:2:36"), "{error}");
 }

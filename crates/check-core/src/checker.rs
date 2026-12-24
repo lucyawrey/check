@@ -60,6 +60,7 @@ pub struct Info {
     pub shapes: HashMap<String, Shape>,
     /// Markup field tags filling a field that isn't a list, so they hold their one element.
     pub single_field_tags: HashSet<NodeId>,
+    pub json_maps: HashSet<NodeId>,
     pub type_args: HashMap<NodeId, HashMap<String, Ty>>,
 }
 
@@ -167,6 +168,15 @@ type OwnMethod = (String, Vec<(Sig, HashMap<String, Ty>)>);
 enum ArgSource<'a> {
     Expr(&'a Expr),
     Spread(Ty, Span),
+}
+
+impl ArgSource<'_> {
+    fn span(&self) -> Span {
+        match self {
+            ArgSource::Expr(e) => e.span,
+            ArgSource::Spread(_, span) => *span,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -277,6 +287,7 @@ pub struct Checker<'s> {
     body_writes: HashSet<String>,
     in_try: bool,
     json: bool,
+    pure_data: bool,
     unwrapped: HashMap<NodeId, Ty>,
     try_points: usize,
     without_value: HashMap<Span, usize>,
@@ -375,6 +386,7 @@ pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Ve
         body_writes: HashSet::new(),
         in_try: false,
         json: false,
+        pure_data: false,
         unwrapped: HashMap::new(),
         try_points: 0,
         without_value: HashMap::new(),
@@ -1012,6 +1024,7 @@ impl Checker<'_> {
         }
         let (decl, owner, pure) = (entry.decl.clone(), entry.owner.clone(), entry.pure);
         let saved_json = std::mem::replace(&mut self.json, entry.json);
+        let saved_pure = std::mem::replace(&mut self.pure_data, pure);
         if let Some(owner) = &owner
             && let Some(bad) = self.non_constant(&decl.value, owner)
         {
@@ -1031,6 +1044,7 @@ impl Checker<'_> {
         self.scopes = saved_scopes;
         self.current_type = saved_type;
         self.json = saved_json;
+        self.pure_data = saved_pure;
         // Runs after typing, which records what each call and name resolved to.
         if pure && let Some(bad) = self.non_literal(&decl.value) {
             self.error(Code::code_in_pure_data, bad.span);
@@ -2554,13 +2568,21 @@ impl Checker<'_> {
         span: Span,
         expected: Option<&Ty>,
     ) -> Ty {
-        for a in args {
-            if let Some(name) = &a.name
-                && self.field(class, &[], name).is_some_and(|f| f.private)
-            {
-                self.error(Code::private_member, a.value.span);
-            }
+        let (private, public): (Vec<&Arg>, Vec<&Arg>) = args.iter().partition(|a| {
+            (a.name.as_ref())
+                .is_some_and(|name| self.field(class, &[], name).is_some_and(|f| f.private))
+        });
+        for a in &private {
+            self.expr(&a.value, None);
+            self.error(Code::private_member, a.value.span);
         }
+        let without_private: Vec<Arg>;
+        let args = if private.is_empty() {
+            args
+        } else {
+            without_private = public.into_iter().cloned().collect();
+            &without_private
+        };
         let init = format!("{class}.init");
         if self.funcs.contains_key(&init) {
             self.note_use(&init, span);
@@ -2951,7 +2973,7 @@ impl Checker<'_> {
             ExprKind::Float(_) => Ty::Float,
             ExprKind::Bool(_) => Ty::Bool,
             ExprKind::Char(_) => Ty::Char,
-            ExprKind::Str(segs) if self.json => self.json_string(expr, segs, expected),
+            ExprKind::Str(segs) if self.pure_data => self.data_string(expr, segs, expected),
             ExprKind::Str(segs) => {
                 for seg in segs {
                     if let StrSeg::Expr(e) = seg {
@@ -3214,6 +3236,12 @@ impl Checker<'_> {
             return self.construct(expr.id, class, args, expr.span, expected.as_ref());
         }
         if self.json
+            && let Some(Ty::Named(name, map_args)) = &expected
+            && name == MAP
+        {
+            return self.json_map(expr, args, &map_args[0], &map_args[1]);
+        }
+        if self.json
             && let Some(Ty::Named(enum_name, _)) = &expected
             && matches!(self.types.get(enum_name), Some(TypeDef::Enum(_)))
         {
@@ -3253,18 +3281,16 @@ impl Checker<'_> {
         Ty::Record(names, fields)
     }
 
-    fn json_string(&mut self, expr: &Expr, segs: &[StrSeg], expected: Option<&Ty>) -> Ty {
-        let enum_name = match expected.map(|e| self.subst.shallow(e)) {
-            Some(Ty::Maybe(inner)) => self.subst.shallow(&inner),
-            Some(e) => e,
-            None => return Ty::Str,
-        };
-        let Ty::Named(enum_name, _) = enum_name else {
+    fn data_string(&mut self, expr: &Expr, segs: &[StrSeg], expected: Option<&Ty>) -> Ty {
+        let Some(Ty::Named(enum_name, _)) = self.expected_without_maybe(expected) else {
             return Ty::Str;
         };
-        let (Some(TypeDef::Enum(_)), [StrSeg::Text(name)]) = (self.types.get(&enum_name), segs)
-        else {
+        if enum_name == DYN || !matches!(self.types.get(&enum_name), Some(TypeDef::Enum(_))) {
             return Ty::Str;
+        }
+        let name = match segs {
+            [StrSeg::Text(name)] => name,
+            _ => "",
         };
         if self.variant(&enum_name, name).is_none() {
             return self.error(Code::unknown_variant, expr.span);
@@ -3297,6 +3323,18 @@ impl Checker<'_> {
             .or_default()
             .list_to_record = true;
         Ty::Record(Vec::new(), fields)
+    }
+
+    fn json_map(&mut self, expr: &Expr, entries: &[Arg], key: &Ty, value: &Ty) -> Ty {
+        if self.subst.shallow(key) != Ty::Str {
+            return self.error(Code::type_mismatch, expr.span);
+        }
+        for entry in entries {
+            let t = self.expr(&entry.value, Some(value));
+            self.expect(&entry.value, &t, value);
+        }
+        self.info.json_maps.insert(expr.id);
+        Ty::Named(MAP.to_string(), vec![Ty::Str, value.clone()])
     }
 
     fn json_tagged(
@@ -4314,12 +4352,14 @@ impl Checker<'_> {
                 }
                 _ => {
                     self.skip_arg(source);
-                    match source {
-                        ArgSource::Expr(e) if self.json => {
-                            self.error(Code::wrong_arguments, e.span);
-                        }
-                        _ => ok = false,
-                    }
+                    let code = if params.iter().any(|p| &p.name == arg_name) {
+                        Code::wrong_arguments
+                    } else {
+                        Code::unknown_argument
+                    };
+                    let mut d = Diagnostic::error(code, source.span());
+                    d.detail = Some(arg_name.clone());
+                    self.diags.push(d);
                 }
             }
         }

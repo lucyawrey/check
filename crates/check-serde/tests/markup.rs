@@ -405,3 +405,15 @@ fn unchecked_reading_refuses_files_that_can_run_code() {
         assert!(error.to_string().contains("not_pure_data"), "{error}");
     }
 }
+
+#[test]
+fn an_attribute_string_names_an_enums_variant() {
+    let panel: El = read("page.cml", "<Panel align=\"Center\"/>", "ui.Panel").unwrap();
+    let El::Panel { align, .. } = panel else {
+        panic!("{panel:?}")
+    };
+    assert_eq!(align, Align::Center);
+    let page = |align| format!("<Page title=\"T\"><tabs><Panel align=\"{align}\"/></tabs></Page>");
+    check_error("page.cml", &page("Middle"), "unknown_variant");
+    check_error("page.cmlx", &page("Center"), "type_mismatch");
+}

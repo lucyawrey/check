@@ -80,6 +80,7 @@ codes! {
     type_mismatch,
     type_needed,
     wrong_arguments,
+    unknown_argument,
     unknown_method,
     not_callable,
     invalid_operand_types,
