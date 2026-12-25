@@ -882,3 +882,36 @@ for n in 0..3000 { round(n) }
 print(held)",
     );
 }
+
+#[test]
+fn memory_stays_bounded_through_defaults_and_boxes_in_interface_calls() {
+    stays_bounded(
+        "interface Shape { func area() -> Int }
+implement Shape for String { func area() -> Int { this.length() } }
+interface Source {
+  func one(tag: String = \"one {1 + 1}\") -> Shape
+  func maybe(...tags: String[] = [\"a\", \"b\"]) -> Shape?
+  func many(tags: String[] = []) -> Shape[]
+}
+class Words(word: String)
+implement Source for Words {
+  func one(tag: String) -> String { \"{this.word} {tag}\" }
+  func maybe(...tags: String[]) -> String? { Some(\"{this.word} {tags}\") }
+  func many(tags: String[] = [\"x{1}\", \"y{2}\"]) -> String[] { tags.map(func(t) => \"{t} {this.word}\") }
+}
+func total<S: Source>(source: S) -> Int {
+  var sum = source.one().area()
+  if source.maybe() is Some(shape) { sum += shape.area() }
+  for shape in source.many() { sum += shape.area() }
+  sum
+}
+var held: Source = Words(\"held\")
+var sum = 0
+for n in 0..3000 {
+  let source: Source = Words(\"word {n}\")
+  sum += total(source) + total(Words(\"own {n}\")) + source.many([\"{n}\"]).length()
+  sum += source.maybe(\"{n}\", \"b\").orPanic().area()
+}
+print(sum)",
+    );
+}

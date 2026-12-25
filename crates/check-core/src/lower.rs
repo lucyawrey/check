@@ -873,7 +873,15 @@ impl<'a> Lowerer<'a> {
             (own_params, &type_args),
             (&declared.decl.params[..], &declared.type_args),
         ];
-        self.with_defaults(given, &versions, &tys, span)
+        let args = self.with_defaults(given, &versions, &tys, span)?;
+        let returns_from_caller = args.iter().find_map(|arg| match arg {
+            Arg::Value(value) if value.may_exit() => Some(value.span),
+            _ => None,
+        });
+        match returns_from_caller {
+            Some(span) => unsupported(span),
+            None => Ok(args),
+        }
     }
 
     fn with_defaults(
@@ -978,6 +986,7 @@ impl<'a> Lowerer<'a> {
         let Ty::Named(iface_name, iface_args) = &interface else {
             unreachable!("an interface is named");
         };
+        (self.in_main, self.ret) = (false, ret.clone());
         self.locals = vec![interface.clone()];
         self.locals.extend(params.iter().flatten().cloned());
         let param_count = self.locals.len();
@@ -2501,11 +2510,11 @@ impl<'a> Lowerer<'a> {
             (Ast::Index(..), Ty::Maybe(elem)) if advances_iterator => *elem,
             (_, recv_ty) => recv_ty,
         };
-        if declared.is_some() {
+        if let Some(declared) = &declared {
             if let Ty::Named(iface, _) = &recv_ty
                 && self.interfaces.contains_key(iface.as_str())
             {
-                let declared = declared.expect("an interface's method");
+                let declared = declared.clone();
                 return self.dispatch_call(e, recv, &recv_ty, declared, advances_iterator, args);
             }
             decl = self.method_decl(&recv_ty, name);
