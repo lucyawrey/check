@@ -65,6 +65,11 @@ const LIBRARY: &[(usize, &str, &str)] = &[
     ),
     (
         STD,
+        "lib/std/iter.check",
+        include_str!("../../../lib/std/iter.check"),
+    ),
+    (
+        STD,
         "lib/std/maybe.check",
         include_str!("../../../lib/std/maybe.check"),
     ),

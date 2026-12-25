@@ -651,7 +651,7 @@ impl Interpreter<'_> {
                 self.depth -= 1;
                 result
             }
-            Resolved::Dynamic(_) => unreachable!("only method calls dispatch at run time"),
+            Resolved::Dynamic { .. } => unreachable!("only method calls dispatch at run time"),
             Resolved::Static(key) | Resolved::Method(key) => {
                 let decl = self.funcs[key].clone();
                 self.call_named(&decl, args, span, None)
@@ -663,7 +663,7 @@ impl Interpreter<'_> {
         self.info
             .implements
             .get(tag)
-            .is_some_and(|i| i.contains(iface))
+            .is_some_and(|i| i.contains_key(iface))
     }
 
     fn compare_by_method(&mut self, op: BinOp, l: Value, r: Value, span: Span) -> Eval {
@@ -1765,6 +1765,25 @@ impl Interpreter<'_> {
             }
             ExprKind::For(pattern, iter, body, false) => {
                 let wraps = self.info.wrapping.contains(&expr.id);
+                if let Some(looped) = self.info.iterator_loops.get(&expr.id) {
+                    let source = deref(self.expr(iter)?);
+                    let mut iterator = match looped.over_iterable {
+                        true => self.call_on(source, "iterator", iter.span)?.0,
+                        false => source,
+                    };
+                    loop {
+                        self.spend(1, expr.span)?;
+                        let (item, advanced) = self.call_on(iterator, "next", iter.span)?;
+                        iterator = advanced;
+                        let Value::Some(item) = item else {
+                            return Ok(if wraps { Value::None } else { Value::Void });
+                        };
+                        let result = self.for_body(pattern, &item, body)?;
+                        if let Some(v) = loop_end(result, wraps)? {
+                            return Ok(v);
+                        }
+                    }
+                }
                 // Each holds its collection's `Rc`, so the loop walks the collection as it was
                 // when the loop started, without copying it.
                 let items: Box<dyn Iterator<Item = Value>> = match self.expr(iter)? {
@@ -1780,11 +1799,7 @@ impl Interpreter<'_> {
                 };
                 for item in items {
                     self.spend(1, expr.span)?;
-                    let mut binds = Vec::new();
-                    self.matches(pattern, &item, &mut binds)?;
-                    self.frame().scopes.push(binds.into_iter().collect());
-                    let result = self.expr(body);
-                    self.frame().scopes.pop();
+                    let result = self.for_body(pattern, &item, body)?;
                     if let Some(v) = loop_end(result, wraps)? {
                         return Ok(v);
                     }
@@ -1807,6 +1822,22 @@ impl Interpreter<'_> {
                 Err(Flow::Return(v))
             }
         }
+    }
+
+    fn for_body(&mut self, pattern: &Pattern, item: &Value, body: &Expr) -> Result<Eval, Flow> {
+        let mut binds = Vec::new();
+        self.matches(pattern, item, &mut binds)?;
+        self.frame().scopes.push(binds.into_iter().collect());
+        let result = self.expr(body);
+        self.frame().scopes.pop();
+        Ok(result)
+    }
+
+    fn call_on(&mut self, this: Value, name: &str, span: Span) -> Result<(Value, Value), Flow> {
+        let decl = self.find_method(&this, name);
+        let keep_this = ["this".to_string()];
+        let (result, mut kept) = self.run_decl(&decl, Vec::new(), Some(this), span, &keep_this)?;
+        Ok((result, kept.pop().expect("this is kept")))
     }
 
     fn binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> Eval {
@@ -2172,7 +2203,17 @@ impl Interpreter<'_> {
                 let this = deref(self.read_steps(&mut root, &steps)?);
                 return self.call_changing(&decl, args, span, this, (root, steps));
             }
-            Some(Resolved::Dynamic(name)) => {
+            Some(Resolved::Dynamic {
+                advances_iterator: true,
+                ..
+            }) => {
+                let mut steps = Vec::new();
+                let mut root = self.path(recv, &mut steps)?;
+                let this = deref(self.read_steps(&mut root, &steps)?);
+                let decl = self.find_method(&this, name);
+                return self.call_changing(&decl, args, span, this, (root, steps));
+            }
+            Some(Resolved::Dynamic { .. }) => {
                 let this = deref(self.expr(recv)?);
                 let decl = self.find_method(&this, name);
                 return self.call_named(&decl, args, span, Some(this));

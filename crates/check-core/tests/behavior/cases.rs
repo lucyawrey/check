@@ -4743,3 +4743,497 @@ fn a_string_in_a_data_file_names_an_enums_variant() {
         "type_mismatch"
     );
 }
+
+const COUNTDOWN: &str = "class Countdown(var n: Int)
+implement Iterator<Int> for Countdown {
+  func next() -> Int? {
+    if this.n == 0 { return None }
+    this.n -= 1
+    Some(this.n + 1)
+  }
+}
+shared class Ticker(var n: Int)
+implement Iterator<Int> for Ticker {
+  func next() -> Int? {
+    if this.n == 0 { return None }
+    this.n -= 1
+    Some(this.n + 1)
+  }
+}
+class Bag(items: Int[])
+implement Iterable<Int> for Bag {
+  func iterator() -> Iterator<Int> { this.items.iterator() }
+}
+func listed(xs: Iterable<Int>) -> Int[] { xs.toList() }
+func added<I: Iterable<Int>>(xs: I) -> Int {
+  var sum = 0
+  for x in xs { sum += x }
+  sum
+}
+";
+
+fn iterates(src: &str) -> String {
+    output(&format!("{COUNTDOWN}{src}"))
+}
+
+fn iterator_error(src: &str) -> String {
+    first_error(&format!("{COUNTDOWN}{src}"))
+}
+
+#[test]
+fn for_goes_through_a_users_iterator_or_iterable() {
+    let src = "for i in Countdown(3) { print(i) }
+for i in Ticker(2) { print(i) }
+let bag = Bag([7, 8])
+for i in bag { print(i) }
+for i in bag { print(i) }
+let it: Iterator<Int> = Countdown(1)
+for i in it { print(i) }
+print(added(bag))";
+    assert_eq!(iterates(src), "3\n2\n1\n2\n1\n7\n8\n7\n8\n1\n15");
+    assert_eq!(
+        iterator_error("class Empty {}\nfor x in Empty() {}"),
+        "not_iterable"
+    );
+}
+
+#[test]
+fn a_for_leaves_a_value_class_iterator_as_it_was_and_advances_a_shared_one() {
+    let src = "let value = Countdown(2)
+for i in value { print(i) }
+print(value.n)
+let ticker = Ticker(2)
+for i in ticker { print(i) }
+print(ticker.n)";
+    assert_eq!(iterates(src), "2\n1\n2\n2\n1\n0");
+}
+
+#[test]
+fn next_advances_a_var_and_not_a_copy_made_before() {
+    let src = "var it: Iterator<Int> = Countdown(3)
+let copy = it
+print(it.next())
+print(it.next())
+for i in copy { print(i) }
+var its: Iterator<Int>[] = [Countdown(5), Ticker(9)]
+print(its[0].next())
+print(its[0].next())
+print(its[1].next())
+func firstTwo<I: Iterator<Int>>(from: I) -> (Int?, Int?) {
+  var it = from
+  let first = it.next()
+  (first, it.next())
+}
+print(firstTwo(Countdown(8)))
+print(firstTwo(Ticker(6)))
+func secondOf<I: Iterator<Int>>(var its: I[]) -> Int? {
+  its[0].next()
+  its[0].next()
+}
+print(secondOf([Countdown(8)]))
+print(secondOf([Ticker(6)]))";
+    assert_eq!(
+        iterates(src),
+        "Some(3)\nSome(2)\n3\n2\n1\nSome(5)\nSome(4)\nSome(9)\n(Some(8), Some(7))\n(Some(6), Some(5))\nSome(7)\nSome(5)"
+    );
+}
+
+#[test]
+fn calling_next_needs_a_var() {
+    for src in [
+        "let it = Countdown(3)\nit.next()",
+        "let it: Iterator<Int> = Countdown(3)\nit.next()",
+        "let it: Iterator<Int> = Ticker(3)\nit.next()",
+        "let its: Iterator<Int>[] = [Ticker(3)]\nits[0].next()",
+        "func f<I: Iterator<Int>>(it: I) { it.next() }",
+        "func f() -> Iterator<Int> { Countdown(3) }\nf().next()",
+    ] {
+        assert_eq!(iterator_error(src), "changes_let", "{src}");
+    }
+    assert_eq!(
+        iterates("let it = Ticker(3)\nprint(it.next())\nprint(it.n)"),
+        "Some(3)\n2"
+    );
+    assert_eq!(
+        iterator_error("var it: Iterator<Int>? = Some(Countdown(3))\nit?.next()"),
+        "optional_changing_call"
+    );
+}
+
+#[test]
+fn an_iterator_can_wrap_another() {
+    let src = "class Doubled(var inner: Iterator<Int>)
+implement Iterator<Int> for Doubled {
+  func next() -> Int? { Some(try this.inner.next() * 2) }
+}
+class Paired<A, B>(var a: Iterator<A>, var b: Iterator<B>)
+implement Iterator<(A, B)> for Paired<A, B> {
+  func next() -> (A, B)? { Some((try this.a.next(), try this.b.next())) }
+}
+var doubled = Doubled(Countdown(3))
+let copy = doubled
+print(doubled.next())
+for i in Doubled(copy) { print(i) }
+for (n, word) in Paired(Doubled(Ticker(5)), [\"a\", \"b\"].iterator()) { print(\"{n}{word}\") }";
+    assert_eq!(iterates(src), "Some(6)\n12\n8\n4\n10a\n8b");
+}
+
+#[test]
+fn a_for_over_an_iterator_stops_at_none_break_or_return() {
+    let src = "class Naturals(var n: Int = 0)
+implement Iterator<Int> for Naturals {
+  func next() -> Int? {
+    this.n += 1
+    Some(this.n)
+  }
+}
+class Gaps(var left: Int)
+implement Iterator<Int?> for Gaps {
+  func next() -> Int?? {
+    if this.left == 0 { return None }
+    this.left -= 1
+    Some(if this.left mod 2 == 0 { None } else { Some(this.left) })
+  }
+}
+for gap in Gaps(3) { print(gap) }
+for n in Naturals() {
+  if n mod 2 == 0 { continue }
+  if n > 5 { break }
+  print(n)
+}
+let found = for n in Naturals() { if n * n > 50 { break n } }
+print(found)
+let missing = for n in Countdown(3) { if n > 5 { break n } }
+print(missing)
+func firstOver(limit: Int) -> Int {
+  for a in Naturals() {
+    for b in Countdown(a) { if a * b > limit { return a * 100 + b } }
+  }
+  0
+}
+print(firstOver(10))";
+    assert_eq!(
+        iterates(src),
+        "None\nSome(1)\nNone\n1\n3\n5\nSome(8)\nNone\n404"
+    );
+}
+
+#[test]
+fn iterators_with_different_items_work_side_by_side() {
+    let src = "class Halves(var x: Float)
+implement Iterator<Float> for Halves {
+  func next() -> Float? {
+    if this.x < 1.0 { return None }
+    this.x = this.x / 2.0
+    Some(this.x)
+  }
+}
+class Words(var left: String[])
+implement Iterator<String> for Words {
+  func next() -> String? { this.left.pop() }
+}
+class Repeated<T>(item: T, var times: Int)
+implement Iterator<T> for Repeated<T> {
+  func next() -> T? {
+    if this.times == 0 { return None }
+    this.times -= 1
+    Some(this.item)
+  }
+}
+func shown<T>(it: Iterator<T>) -> String {
+  var out = \"\"
+  for x in it { out += \"{[x]}\" }
+  out
+}
+print(shown(Halves(4.0)))
+print(shown(Words([\"b\", \"a\"])))
+print(shown(Countdown(2)))
+print(shown(Repeated(true, 2)))
+print(shown(Repeated(\"hi\", 1)))";
+    assert_eq!(
+        iterates(src),
+        "[2.0][1.0][0.5]\n[\"a\"][\"b\"]\n[2][1]\n[true][true]\n[\"hi\"]"
+    );
+}
+
+#[test]
+fn an_interface_of_numbers_and_floats_calls_only_the_matching_types() {
+    let src = "interface Source<T> { func get() -> T }
+class Whole(n: Int)
+implement Source<Int> for Whole { func get() -> Int { this.n } }
+class Part(x: Float)
+implement Source<Float> for Part { func get() -> Float { this.x } }
+let whole: Source<Int> = Whole(1)
+let part: Source<Float> = Part(0.5)
+print(whole.get())
+print(part.get())";
+    assert_eq!(output(src), "1\n0.5");
+}
+
+#[test]
+fn built_in_collections_are_iterable() {
+    let src = "for xs in [listed([1, 2]), listed(Set([3, 4])), listed(5..8), listed(5..=8), listed(3..3)] { print(xs) }
+print(added([1, 2]) + added(Set([3, 4])) + added(5..8))
+let ages: Iterable<(String, Int)> = [\"ana\" = 31, \"bo\" = 27]
+for (name, age) in ages { print(\"{name} {age}\") }
+print([\"ana\" = 31].toList())
+print(added(9223372036854775806..=9223372036854775807 - 1))
+let most = -9223372036854775807 - 1
+print(listed(most..most))
+print(listed(most..=most))
+let open: Iterable<Int> = (9223372036854775806..)
+for i in open { print(i) }";
+    assert_eq!(
+        iterates(src),
+        "[1, 2]\n[3, 4]\n[5, 6, 7]\n[5, 6, 7, 8]\n[]\n28\nana 31\nbo 27\n[(\"ana\", 31)]\n9223372036854775806\n[]\n[-9223372036854775808]\n9223372036854775806\n9223372036854775807"
+    );
+    panics_with("print((0..).toList())", "open_range_without_end");
+}
+
+#[test]
+fn to_list_collects_an_iterables_items() {
+    let src = "class Indexed<T>(items: T[])
+implement Iterable<(Int, T)> for Indexed<T> {
+  func iterator() -> Iterator<(Int, T)> { this.items.enumerate().iterator() }
+}
+implement Iterable<Char> for String {
+  func iterator() -> Iterator<Char> { this.chars().iterator() }
+}
+func collected<T>(xs: Iterable<T>) -> T[] { xs.toList() }
+func size<T, I: Iterable<T>>(xs: I) -> Int { xs.toList().length() }
+print(size(Bag([1, 2])) + size([\"a\"]) + size(['x' = 2]))
+print(Bag([1, 2]).toList().map(func(n) => n * 2))
+print(Indexed([\"a\", \"b\"]).toList())
+print(collected(Indexed([1.5])))
+for (i, c) in Indexed(['x']) { print(\"{i}{c}\") }
+for c in \"hi\" { print(c) }
+print(\"hey\".toList())
+print(collected(\"yo\"))";
+    assert_eq!(
+        iterates(src),
+        "4\n[2, 4]\n[(0, \"a\"), (1, \"b\")]\n[(0, 1.5)]\n0x\nh\ni\n['h', 'e', 'y']\n['y', 'o']"
+    );
+}
+
+#[test]
+fn only_an_iterators_next_can_change_this() {
+    let named_next = "interface Steps { func next() -> Int }
+class S(var n: Int)
+implement Steps for S { func next() -> Int { this.n += 1; this.n } }";
+    assert_eq!(first_error(named_next), "interface_changes_this");
+    let own_iterator = "interface Iterator<T> { func next() -> T? }
+class S(var n: Int)
+implement Iterator<Int> for S {
+  func next() -> Int? {
+    this.n += 1
+    None
+  }
+}";
+    assert_eq!(first_error(own_iterator), "interface_changes_this");
+    let both = "interface Steps { func next() -> Int? }\nimplement Steps for Countdown {}";
+    assert_eq!(iterator_error(both), "interface_changes_this");
+}
+
+const BUMP: &str = "interface Bump {
+  var n: Int
+  func bump() { this.n += 1 }
+  func twice() {
+    this.bump()
+    this.bump()
+  }
+}
+";
+
+#[test]
+fn a_default_that_changes_this_is_only_for_shared_classes() {
+    for src in [
+        "class C(var n: Int): Bump",
+        "class C(var n: Int)\nimplement Bump for C {}",
+    ] {
+        assert_eq!(
+            first_error(&format!("{BUMP}{src}")),
+            "interface_changes_this"
+        );
+    }
+    let src = "shared class S(var n: Int)
+implement Bump for S {}
+implement S { func thrice() { this.twice(); this.bump() } }
+func bumped<B: Bump>(b: B) { b.bump() }
+let s = S(0)
+s.bump()
+print(s.n)
+let b: Bump = s
+b.twice()
+print(s.n)
+bumped(s)
+bumped(b)
+print(b.n)
+s.thrice()
+print(s.n)";
+    assert_eq!(output(&format!("{BUMP}{src}")), "1\n3\n5\n8");
+}
+
+#[test]
+fn an_interface_can_extend_iterator() {
+    let src = "interface Peeking: Iterator<Int> {
+  func left() -> Int
+  func rest() -> String { \"{this.left()} left\" }
+}
+implement Peeking for Countdown { func left() -> Int { this.n } }
+interface Counting: Iterator<Int> {
+  var n: Int
+  func next() -> Int? {
+    this.n += 1
+    Some(this.n)
+  }
+  func skipped() -> Int? {
+    this.next()
+    this.next()
+  }
+}
+shared class Counter(var n: Int)
+implement Counting for Counter {}
+var it: Peeking = Countdown(3)
+print(it.next())
+print(it.rest())
+for i in it { print(i) }
+print(it.left())
+let counter = Counter(0)
+print(counter.next())
+print(counter.skipped())
+var counting: Counting = counter
+print(counting.next())
+for i in counting { if i > 5 { break } }
+print(counter.n)";
+    assert_eq!(
+        iterates(src),
+        "Some(3)\n2 left\n2\n1\n2\nSome(1)\nSome(3)\nSome(4)\n6"
+    );
+    let skip = "interface Skipping: Iterator<Int> { func skip() { this.next() } }\nimplement Skipping for Countdown {}";
+    assert_eq!(iterator_error(skip), "interface_changes_this");
+}
+
+#[test]
+fn a_type_with_both_interfaces_is_used_as_the_one_its_type_names() {
+    let src = "class Both(var n: Int)
+implement Iterator<Int> for Both {
+  func next() -> Int? {
+    if this.n == 0 { return None }
+    this.n -= 1
+    Some(this.n)
+  }
+}
+implement Iterable<Int> for Both {
+  func iterator() -> Iterator<Int> { [10, 20].iterator() }
+}
+func through<I: Iterator<Int>>(it: I) { for i in it { print(i) } }
+for i in Both(1) { print(i) }
+through(Both(1))
+print(added(Both(1)))
+print(listed(Both(1)))
+print(Both(1).toList())";
+    assert_eq!(iterates(src), "0\n0\n30\n[10, 20]\n[10, 20]");
+}
+
+#[test]
+fn a_for_counts_as_calling_next_before_each_pass() {
+    let clearing = "var xs = [\"a\" = 1]
+class Clearing(var left: Int)
+implement Iterator<Int> for Clearing {
+  func next() -> Int? {
+    xs = [=]
+    if this.left == 0 { return None }
+    this.left -= 1
+    Some(this.left)
+  }
+}
+let key = \"a\"
+if xs.contains(key) {
+  for _ in Clearing(2) {
+    let n: Int = xs[key]
+  }
+}";
+    assert_eq!(first_error(clearing), "unhandled_maybe");
+    let clearing_default = "var xs = [\"a\" = 1]
+interface Clears: Iterator<Int> {
+  func next() -> Int? {
+    xs = [=]
+    Some(1)
+  }
+}
+class C(n: Int)
+implement Clears for C {}
+let it: Iterator<Int> = C(1)
+let key = \"a\"
+if xs.contains(key) {
+  for _ in it {
+    let n: Int = xs[key]
+  }
+}";
+    assert_eq!(first_error(clearing_default), "unhandled_maybe");
+    let reading = "let limit = 2
+class Limited(var n: Int = 0)
+implement Iterator<Int> for Limited {
+  func next() -> Int? {
+    if this.n == limit { return None }
+    this.n += 1
+    Some(this.n)
+  }
+}
+";
+    for test in [
+        "test func t() { for i in Limited() { expect(i > 0, true) } }",
+        "test func t() {\n  let it: Iterator<Int> = Limited()\n  for i in it { expect(i > 0, true) }\n}",
+    ] {
+        assert_eq!(
+            first_error(&format!("{reading}{test}")),
+            "test_uses_top_level"
+        );
+    }
+    let unrelated = "test func t() {
+  expect([1, 2].toList(), [1, 2])
+  expect(Set([1]).toList().length() + (0..3).toList().length(), 4)
+  for x in [1] { expect(x, 1) }
+}";
+    assert_eq!(
+        failures(&format!("{reading}{unrelated}")),
+        [("test.check t".to_string(), None)]
+    );
+}
+
+#[test]
+fn a_next_that_replaces_the_iterator_it_was_called_on_panics() {
+    for class in ["class", "shared class"] {
+        let src = format!(
+            "{class} G(n: Int)
+implement Iterator<Int> for G {{
+  func next() -> Int? {{
+    it = G(this.n + 1)
+    Some(this.n)
+  }}
+}}
+var it: Iterator<Int> = G(1)
+it.next()"
+        );
+        panics_with(&src, "ref_changed_elsewhere");
+    }
+}
+
+#[test]
+fn std_names_dont_clash_with_a_programs_own() {
+    let src = "let item = 1\nlet start = 2\nlet bounds = 3\nprint(item + start + bounds)";
+    assert_eq!(output(src), "6");
+    assert_eq!(warnings(src), Vec::<String>::new());
+}
+
+#[test]
+fn a_panic_in_next_names_the_loop_that_called_it() {
+    let src = "class Bad(var n: Int)
+implement Iterator<Int> for Bad {
+  func next() -> Int? { Some(1 div this.n) }
+}
+for i in Bad(0) { print(i) }";
+    let text = panic_text(src);
+    assert!(text.contains("test.check:3:30"), "{text}");
+    assert!(text.contains("at test.check:5:10"), "{text}");
+}
