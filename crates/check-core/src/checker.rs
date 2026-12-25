@@ -303,6 +303,7 @@ pub struct Checker<'s> {
     flow: Flow,
     body_writes: HashSet<String>,
     in_try: bool,
+    in_default: bool,
     json: bool,
     pure_data: bool,
     unwrapped: HashMap<NodeId, Ty>,
@@ -402,6 +403,7 @@ pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Ve
         flow: Flow::default(),
         body_writes: HashSet::new(),
         in_try: false,
+        in_default: false,
         json: false,
         pure_data: false,
         unwrapped: HashMap::new(),
@@ -560,7 +562,7 @@ impl Checker<'_> {
         let own_methods = self.check_impls();
         for (default, ty, owner) in std::mem::take(&mut self.defaults) {
             self.current_type = owner;
-            let actual = self.expr(&default, Some(&ty));
+            let actual = self.default(&default, Some(&ty));
             self.subsume(default.id, &actual, &ty);
         }
         self.current_type = None;
@@ -1002,7 +1004,7 @@ impl Checker<'_> {
             let ty = match (&p.ty, &p.default) {
                 (Some(t), _) => self.type_from(t),
                 (None, Some(default)) if p.is_rest => {
-                    let t = self.expr(default, None);
+                    let t = self.default(default, None);
                     self.resolve(&t)
                 }
                 (None, Some(_)) => self.subst.fresh(),
@@ -1042,6 +1044,13 @@ impl Checker<'_> {
         params
     }
 
+    fn default(&mut self, default: &Expr, expected: Option<&Ty>) -> Ty {
+        self.in_default = true;
+        let ty = self.expr(default, expected);
+        self.in_default = false;
+        ty
+    }
+
     fn const_type(&mut self, key: &str) -> Ty {
         let entry = self.consts.get_mut(key).expect("const");
         match entry.state {
@@ -1062,6 +1071,7 @@ impl Checker<'_> {
         }
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
         let saved_type = std::mem::replace(&mut self.current_type, owner);
+        let saved_default = std::mem::replace(&mut self.in_default, false);
         let declared = decl.ty.as_ref().map(|t| self.type_from(t));
         let actual = self.expr(&decl.value, declared.as_ref());
         let ty = match declared {
@@ -1073,6 +1083,7 @@ impl Checker<'_> {
         };
         self.scopes = saved_scopes;
         self.current_type = saved_type;
+        self.in_default = saved_default;
         self.json = saved_json;
         self.pure_data = saved_pure;
         // Runs after typing, which records what each call and name resolved to.
@@ -3817,7 +3828,10 @@ impl Checker<'_> {
     /// Records what a `try` passes up, or reports why the function can't pass it up.
     fn try_fails(&mut self, fails: Fails, operand: &Expr, span: Span) -> bool {
         let Some(ctx) = self.fns.last() else {
-            return true;
+            if self.in_default {
+                self.error(Code::try_outside_failable, span);
+            }
+            return !self.in_default;
         };
         let declared = ctx.declared.as_ref().map(|d| self.subst.shallow(d));
         let passes = match declared {

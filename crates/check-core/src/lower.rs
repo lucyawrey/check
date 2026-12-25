@@ -873,15 +873,7 @@ impl<'a> Lowerer<'a> {
             (own_params, &type_args),
             (&declared.decl.params[..], &declared.type_args),
         ];
-        let args = self.with_defaults(given, &versions, &tys, span)?;
-        let returns_from_caller = args.iter().find_map(|arg| match arg {
-            Arg::Value(value) if value.may_exit() => Some(value.span),
-            _ => None,
-        });
-        match returns_from_caller {
-            Some(span) => unsupported(span),
-            None => Ok(args),
-        }
+        self.with_defaults(given, &versions, &tys, span)
     }
 
     fn with_defaults(
@@ -986,7 +978,6 @@ impl<'a> Lowerer<'a> {
         let Ty::Named(iface_name, iface_args) = &interface else {
             unreachable!("an interface is named");
         };
-        (self.in_main, self.ret) = (false, ret.clone());
         self.locals = vec![interface.clone()];
         self.locals.extend(params.iter().flatten().cloned());
         let param_count = self.locals.len();

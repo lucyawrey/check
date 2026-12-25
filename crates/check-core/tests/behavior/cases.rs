@@ -5380,3 +5380,21 @@ let shape: Shape? = number
 if shape is Some(s) { print(s.area()) }";
     assert_eq!(output(src), "4\n2\n4\n2\n6");
 }
+
+#[test]
+fn a_try_in_a_default_is_an_error_even_when_the_caller_could_pass_it_up() {
+    let half = "func half(n: Int) -> Int? { Some(n div 2) }\n";
+    for default in [
+        "func f(n: Int = try half(4)) -> Int? { n }\nprint(f())",
+        "func f(...ns: Int[] = [try half(4)]) -> Int { ns.length() }",
+        "func f(...ns = [try half(4)]) -> Int { ns.length() }",
+        "class C(n: Int = try half(4))",
+        "interface I { func f(n: Int = try half(4)) }",
+    ] {
+        let src = format!("{half}{default}");
+        assert_eq!(first_error(&src), "try_outside_failable", "{default}");
+    }
+    let lambda =
+        "func f(g: func() -> Int? = func() => Some(try half(4))) -> Int? { g() }\nprint(f())";
+    assert_eq!(output(&format!("{half}{lambda}")), "Some(2)");
+}

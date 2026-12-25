@@ -19,19 +19,3 @@ fn lowers_only_the_functions_the_program_reaches() {
     let names: Vec<&str> = program.funcs.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["main", "four", "twice"]);
 }
-
-#[test]
-fn a_try_in_a_default_taken_through_an_interface_is_unsupported() {
-    for (declared, own) in [("= try half(1)", ""), ("= 1", "= try half(1)")] {
-        let src = format!(
-            "func half(n: Int) -> Int? {{ Some(n div 2) }}
-interface Shape {{ func scaled(by: Int {declared}) -> Int }}
-class Square(n: Int)
-implement Shape for Square {{ func scaled(by: Int {own}) -> Int {{ this.n * by }} }}
-let s: Shape = Square(1)
-print(s.scaled())"
-        );
-        let error = lowered(&src).0.err().expect("a try in a default");
-        assert_eq!(error.code.to_string(), "wasm_unsupported");
-    }
-}

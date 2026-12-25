@@ -47,7 +47,7 @@
 - `unhandled_maybe` a `T?` used where a `T` is needed
 - `doubled_maybe` a `T?` body in an `if` without `else` or a value loop, where a plain `T?` is expected
 - `not_iterable` `for` over something that isn't a list, range, map or set, and doesn't implement `Iterator` or `Iterable`
-- `try_outside_failable` `try` in a function that returns neither a `Maybe` nor a `Result` (added by the agent while building, 2026-11-14)
+- `try_outside_failable` `try` in a function that returns neither a `Maybe` nor a `Result`, or in the default of a parameter or field (added by the agent while building, 2026-11-14)
 - `try_result_in_maybe` `try` on a `Result` in a function returning a `Maybe` (suggests `try x.ok()`)
 - `try_maybe_in_result` `try` on a `Maybe` in a function returning a `Result` (suggests `try x.orErr(...)`)
 - `try_error_mismatch` `try` on a `Result` whose error type differs from the function's
