@@ -253,7 +253,7 @@ fn start<'a>(
             Stmt::Func(decl) => interp.add_func(decl),
             Stmt::Implement(i) => interp.add_members(&i.target, &i.members),
             Stmt::Interface(i) => {
-                for m in i.members.methods.iter().filter(|m| m.body.is_some()) {
+                for m in &i.members.methods {
                     interp.add_func(m);
                 }
             }
@@ -654,7 +654,7 @@ impl Interpreter<'_> {
             Resolved::Dynamic { .. } => unreachable!("only method calls dispatch at run time"),
             Resolved::Static(key) | Resolved::Method(key) => {
                 let decl = self.funcs[key].clone();
-                self.call_named(&decl, args, span, None)
+                self.call_named(&decl, &decl.params, args, span, None)
             }
         }
     }
@@ -768,7 +768,7 @@ impl Interpreter<'_> {
 
     fn construct(&mut self, class_name: &str, args: &[Arg], span: Span) -> Eval {
         let class = self.classes[class_name].clone();
-        let (fields, _) = self.bind_args(&class.fields, args)?;
+        let (fields, _) = self.bind_args(&class.fields, &class.fields, args)?;
         self.build_object(class_name, &class, fields, span)
     }
 
@@ -954,7 +954,7 @@ impl Interpreter<'_> {
         for f in &class.fields {
             fields.push(match given.remove(&f.name) {
                 Some(v) => v,
-                None => self.default_value(f)?,
+                None => self.default_value(f.default.as_ref())?,
             });
         }
         self.build_object(class_name, &class, fields, span)
@@ -1933,7 +1933,7 @@ impl Interpreter<'_> {
             && self.variable(name).is_none()
         {
             if let Some(decl) = self.funcs.get(name).cloned() {
-                return self.call_named(&decl, args, span, None);
+                return self.call_named(&decl, &decl.params, args, span, None);
             }
             match name.as_str() {
                 "print" => {
@@ -1980,11 +1980,12 @@ impl Interpreter<'_> {
     fn call_named(
         &mut self,
         decl: &Rc<FuncDecl>,
+        params: &[Param],
         args: &[Arg],
         span: Span,
         this: Option<Value>,
     ) -> Eval {
-        let (values, places) = self.bind_args(&decl.params, args)?;
+        let (values, places) = self.bind_args(params, &decl.params, args)?;
         let names: Vec<String> = decl.params.iter().map(|p| p.name.clone()).collect();
         let passed = values.clone();
         let (result, kept) = self.run_decl(decl, values, this, span, &names)?;
@@ -1996,12 +1997,13 @@ impl Interpreter<'_> {
     fn call_changing(
         &mut self,
         decl: &Rc<FuncDecl>,
+        params: &[Param],
         args: &[Arg],
         span: Span,
         this: Value,
         (mut root, steps): Place,
     ) -> Eval {
-        let (values, places) = self.bind_args(&decl.params, args)?;
+        let (values, places) = self.bind_args(params, &decl.params, args)?;
         let mut names: Vec<String> = decl.params.iter().map(|p| p.name.clone()).collect();
         names.push("this".to_string());
         let passed = values.clone();
@@ -2084,8 +2086,8 @@ impl Interpreter<'_> {
         self.enter_keeping(frame, body, span, keep)
     }
 
-    fn default_value(&mut self, p: &Param) -> Eval {
-        let Some(d) = &p.default else {
+    fn default_value(&mut self, default: Option<&Expr>) -> Eval {
+        let Some(d) = default else {
             return Ok(Value::Void);
         };
         // A default sees the names where it's declared, not the caller's locals.
@@ -2095,7 +2097,12 @@ impl Interpreter<'_> {
         v
     }
 
-    fn bind_args(&mut self, params: &[Param], args: &[Arg]) -> Result<Bound, Flow> {
+    fn bind_args(
+        &mut self,
+        params: &[Param],
+        own_params: &[Param],
+        args: &[Arg],
+    ) -> Result<Bound, Flow> {
         let mut slots: Vec<Option<Value>> = vec![None; params.len()];
         let mut places: Vec<Option<Place>> = params.iter().map(|_| None).collect();
         let mut rest = Vec::new();
@@ -2123,13 +2130,14 @@ impl Interpreter<'_> {
             }
         }
         let mut values = Vec::with_capacity(params.len());
-        for (i, p) in params.iter().enumerate() {
-            let v = if p.is_rest && (!rest.is_empty() || p.default.is_none()) {
+        for (i, (p, own)) in params.iter().zip(own_params).enumerate() {
+            let default = own.default.as_ref().or(p.default.as_ref());
+            let v = if p.is_rest && (!rest.is_empty() || default.is_none()) {
                 Value::List(Rc::new(std::mem::take(&mut rest)))
             } else {
                 match slots[i].take() {
                     Some(v) => v,
-                    None => self.default_value(p)?,
+                    None => self.default_value(default)?,
                 }
             };
             values.push(v);
@@ -2196,14 +2204,15 @@ impl Interpreter<'_> {
                 let decl = self.funcs[key].clone();
                 if !info.changes_this.contains(key) {
                     let this = deref(self.expr(recv)?);
-                    return self.call_named(&decl, args, span, Some(this));
+                    return self.call_named(&decl, &decl.params, args, span, Some(this));
                 }
                 let mut steps = Vec::new();
                 let mut root = self.path(recv, &mut steps)?;
                 let this = deref(self.read_steps(&mut root, &steps)?);
-                return self.call_changing(&decl, args, span, this, (root, steps));
+                return self.call_changing(&decl, &decl.params, args, span, this, (root, steps));
             }
             Some(Resolved::Dynamic {
+                interface_method,
                 advances_iterator: true,
                 ..
             }) => {
@@ -2211,12 +2220,16 @@ impl Interpreter<'_> {
                 let mut root = self.path(recv, &mut steps)?;
                 let this = deref(self.read_steps(&mut root, &steps)?);
                 let decl = self.find_method(&this, name);
-                return self.call_changing(&decl, args, span, this, (root, steps));
+                let params = &self.funcs[interface_method].clone().params;
+                return self.call_changing(&decl, params, args, span, this, (root, steps));
             }
-            Some(Resolved::Dynamic { .. }) => {
+            Some(Resolved::Dynamic {
+                interface_method, ..
+            }) => {
                 let this = deref(self.expr(recv)?);
                 let decl = self.find_method(&this, name);
-                return self.call_named(&decl, args, span, Some(this));
+                let params = &self.funcs[interface_method].clone().params;
+                return self.call_named(&decl, params, args, span, Some(this));
             }
             Some(r) => return self.resolved(r, args, span),
             None => {}

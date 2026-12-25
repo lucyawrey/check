@@ -106,7 +106,7 @@
 - `not_an_interface` a type named after `:` in a type's header, or before `for` in `implement`, that isn't an interface
 - `unmet_constraint` a type argument that doesn't implement the interfaces its parameter needs (`<T: Shape>`)
 - `missing_implementation` a type missing a method or field an interface it implements requires
-- `wrong_implementation` a method whose parameter or return types don't match its interface's
+- `wrong_implementation` a method whose parameters (types, and which are rest, `ref` or `shared`) or return type don't match its interface's
 - `interface_changes_this` a value type's implementation of an interface method, or an interface default it takes, that changes `this` (use a `shared class`); only the standard library's `Iterator.next()` may
 - `conflicting_defaults` two interfaces with defaults for the same method, which the type doesn't override
 - `field_requirement_needs_class` an interface that requires fields, implemented by an enum or built-in type

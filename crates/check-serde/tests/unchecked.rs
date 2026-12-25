@@ -67,6 +67,46 @@ fn matches_variants_by_name_as_written() {
 }
 
 #[test]
+fn a_string_names_a_variant_without_data() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    enum Sky {
+        Atmosphere,
+        Stars(i64),
+    }
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Scene {
+        sky: Sky,
+        night: Option<Sky>,
+        #[serde(default)]
+        others: Vec<Sky>,
+        name: String,
+    }
+    let read = |path: &str, text: &str| from_str_unchecked::<Scene>(path, text);
+    let scene = |others| Scene {
+        sky: Sky::Atmosphere,
+        night: Some(Sky::Atmosphere),
+        others,
+        name: "Atmosphere".to_string(),
+    };
+    let con = "sky = \"Atmosphere\"
+night = \"Atmosphere\"
+others = [\"Atmosphere\", Stars(2)]
+name = \"Atmosphere\"";
+    let cml = "<Scene sky=\"Atmosphere\" night=\"Atmosphere\" name=\"Atmosphere\" />";
+    let others = vec![Sky::Atmosphere, Sky::Stars(2)];
+    assert_eq!(read("s.con", con).unwrap(), scene(others));
+    assert_eq!(read("s.cml", cml).unwrap(), scene(Vec::new()));
+    for (sky, message) in [
+        ("Fog", "sky: unknown variant `Fog`"),
+        ("Stars", "sky: invalid type: unit variant"),
+    ] {
+        let text = format!("sky = \"{sky}\"\nname = \"n\"");
+        let error = read("s.con", &text).unwrap_err().to_string();
+        assert!(error.starts_with(message), "{error}");
+    }
+}
+
+#[test]
 fn a_missing_field_is_a_serde_error() {
     assert!(matches!(
         from_str_unchecked::<Place>("p.con", "title = \"t\""),
