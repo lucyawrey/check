@@ -10,7 +10,7 @@ use check_core::copy::Text;
 use check_core::diag::{Diagnostic, Severity, Sources, Span};
 use check_core::modules::{entry_of, is_entry_source};
 use check_core::tidy::tidy;
-use check_core::{Checked, Files, check_program, check_types};
+use check_core::{Checked, Files, check_in_editor, check_types};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
@@ -250,7 +250,7 @@ impl Server {
     fn publish(&mut self) -> Vec<Notification> {
         let mut done = HashMap::new();
         for path in self.docs.keys() {
-            self.check_into(path, &mut done, check_program);
+            self.check_into(path, &mut done, check_in_editor);
         }
         let mut by_file: HashMap<String, Vec<lsp_types::Diagnostic>> = self
             .published

@@ -119,7 +119,8 @@ pub const BUILT_IN_METHODS: &[&str] = &[
 ];
 
 /// The step budget for consts and data values, so loading data can't hang a host.
-const DATA_BUDGET: u64 = 10_000_000;
+pub(crate) const DATA_BUDGET: u64 = 10_000_000;
+pub(crate) const EDITOR_BUDGET: u64 = 1_000_000;
 pub(crate) const COPIED_PER_STEP: usize = 32;
 const HOST_FUNCTIONS: &str = "check.cli.";
 
@@ -197,9 +198,15 @@ pub struct ConstFailure {
     pub panic: Panic,
 }
 
-pub fn const_failures(program: &[Stmt], library: &[Stmt], info: &Info) -> Vec<ConstFailure> {
+pub fn const_failures(
+    program: &[Stmt],
+    library: &[Stmt],
+    info: &Info,
+    budget: u64,
+) -> Vec<ConstFailure> {
     let (mut input, mut output) = (std::io::empty(), std::io::sink());
     let (mut interp, order) = declared(program, library, info, 0, &mut input, &mut output);
+    interp.budget = Some(budget);
     let mut failures: Vec<ConstFailure> = Vec::new();
     let mut known = HashSet::new();
     for key in order {

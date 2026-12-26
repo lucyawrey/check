@@ -181,6 +181,14 @@ pub struct Checked {
 }
 
 pub fn check_program(entry: &str, files: &dyn Files, allow_private: bool) -> Checked {
+    check_within(interp::DATA_BUDGET, entry, files, allow_private)
+}
+
+pub fn check_in_editor(entry: &str, files: &dyn Files, allow_private: bool) -> Checked {
+    check_within(interp::EDITOR_BUDGET, entry, files, allow_private)
+}
+
+fn check_within(budget: u64, entry: &str, files: &dyn Files, allow_private: bool) -> Checked {
     let mut checked = check_types(entry, files, allow_private);
     if checked
         .diagnostics
@@ -189,7 +197,8 @@ pub fn check_program(entry: &str, files: &dyn Files, allow_private: bool) -> Che
     {
         return checked;
     }
-    let failures = interp::const_failures(&checked.program, &checked.library, &checked.info);
+    let failures =
+        interp::const_failures(&checked.program, &checked.library, &checked.info, budget);
     let failures = failures
         .into_iter()
         .map(|f| const_diagnostic(f, &checked.sources));

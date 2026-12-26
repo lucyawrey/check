@@ -227,6 +227,18 @@ fn a_failing_const_and_data_file_link_to_where_they_failed() {
 }
 
 #[test]
+fn a_heavy_const_runs_out_of_steps_in_the_editor_before_it_does_in_check() {
+    let heavy = "const n = (0..1100000).toList().length()\nprint(n)";
+    let main = folder("heavy const", &[("main.check", heavy)]).join("main.check");
+    let mut lsp = Lsp::start();
+    assert_eq!(codes_for(&lsp.open(&main, heavy), &main), ["out_of_steps"]);
+    let check = Command::new(env!("CARGO_BIN_EXE_check"))
+        .arg(&main)
+        .status();
+    assert!(check.unwrap().success());
+}
+
+#[test]
 fn offers_a_quick_fix_that_deletes_a_trailing_separator() {
     let dir = folder("quick fix", &[("main.check", "")]);
     let main = dir.join("main.check");
