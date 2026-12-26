@@ -1510,7 +1510,9 @@ impl<'a> Lowerer<'a> {
             }
             Ast::Index(base, index) => {
                 let mut place = deref_place(self.place(base)?);
+                let lets = std::mem::take(&mut self.place_lets);
                 let mut index = self.expr(index)?;
+                self.place_lets = lets;
                 index.span = e.span;
                 let step = match (place.ty(), list_elem(place.ty())) {
                     (_, Some(elem)) => (Step::Index(index), elem.clone()),
@@ -4317,6 +4319,7 @@ impl<'a> Lowerer<'a> {
                 let value = match self.given_arg(&params[i], value)? {
                     Arg::Value(value) => value,
                     Arg::Ref(mut place) => {
+                        prelude.append(&mut self.place_lets);
                         for (step, _) in &mut place.steps {
                             if let Step::Index(index) = step {
                                 let at = self.local(Ty::Int);
@@ -4343,11 +4346,29 @@ impl<'a> Lowerer<'a> {
                 ));
             }
         }
-        let mut lowered = Vec::new();
+        let mut lowered: Vec<Option<Arg>> = Vec::new();
         for ((param, value), early) in params.iter().zip(given).zip(early) {
-            lowered.push(match (value, early) {
+            let arg = match (value, early) {
                 (_, Some(early)) => Some(early),
-                (Some(value), None) => Some(self.given_arg(param, value)?),
+                (Some(value), None) => {
+                    let arg = self.given_arg(param, value)?;
+                    let mut lets = std::mem::take(&mut self.place_lets);
+                    if !lets.is_empty() {
+                        let before: Vec<&mut Expr> = (lowered.iter_mut().flatten())
+                            .filter_map(|arg| match arg {
+                                Arg::Value(v) => Some(v),
+                                Arg::Ref(_) => None,
+                            })
+                            .collect();
+                        let values = before.iter().map(|v| (**v).clone()).collect();
+                        let reads = self.hoisted(values, &mut lets);
+                        for (value, read) in before.into_iter().zip(reads) {
+                            *value = read;
+                        }
+                        prelude.extend(lets);
+                    }
+                    Some(arg)
+                }
                 (None, _) if param.is_rest && !rest.is_empty() => {
                     let ty = tys[lowered.len()].clone();
                     let mut values = Vec::new();
@@ -4360,7 +4381,8 @@ impl<'a> Lowerer<'a> {
                     Some(Arg::Value(expr(ty, span, ExprKind::List(values))))
                 }
                 (None, _) => None,
-            });
+            };
+            lowered.push(arg);
         }
         Ok((prelude, lowered))
     }

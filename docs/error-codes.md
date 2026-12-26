@@ -152,7 +152,7 @@
 - `for_ref_element_gone` a `for ref` element whose index is gone when it's written back
 - `missing_key` a map key that isn't there, on a write path (`m[k] += 1`, `m[k].push(x)`, `m[k]` passed to a `ref` parameter) or in a narrowed read
 - `internal_error` a case the checker should have ruled out reached the interpreter (a bug in Check, not the program); the reason names the case
-- `out_of_steps` a const or `.conx` value that ran past the step budget (10 million loop passes, calls and built-in steps, with a step for each item of a list made from a range, and for every 32 bytes of string built or list items moved) while being worked out; the editor stops at 1 million, so it keeps up as you type
+- `out_of_steps` a const or `.conx` value that ran past the step budget (10 million loop passes, calls and built-in steps, where building or copying long strings and lists also takes steps) while being worked out; the editor stops at 1 million, so it keeps up as you type
 - `data_try_failed` a `try` that failed in a const or `.conx` value
 - `const_cycle` a const or `.conx` value that reaches itself through a function call while it's being worked out
 

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::checker::ORDERING;
 use crate::diag::{Code, Span};
 use crate::dynamic;
-use crate::interp::{COPIED_PER_STEP, Flow, Panic, panic};
+use crate::interp::{BYTES_PER_STEP, BYTES_READ_PER_STEP, Flow, Panic, panic};
 use crate::value::{Record, Value};
 
 pub struct Io<'a> {
@@ -280,11 +280,11 @@ pub fn steps(name: &str, args: &[Value]) -> u64 {
             let (Value::Range(start, end, inclusive), by) = (&args[0], args.get(1)) else {
                 return 0;
             };
-            let by = by.map_or(1, |by| match by {
-                Value::Int(by) => (*by).max(1),
+            let by = match by {
+                Some(Value::Int(by)) => *by,
                 _ => 1,
-            });
-            match *inclusive && *end == i64::MAX {
+            };
+            match by <= 0 || *inclusive && *end == i64::MAX {
                 true => 0,
                 false => (end.saturating_sub(*start).max(0) / by) as u64,
             }
@@ -298,14 +298,14 @@ pub fn steps(name: &str, args: &[Value]) -> u64 {
                 _ => usize::MAX,
             };
             let found = text(&args[0]).matches(text(&args[1])).take(count).count();
-            ((len + found.saturating_mul(text_len(&args[2]))) / COPIED_PER_STEP) as u64
+            ((len + found.saturating_mul(text_len(&args[2]))) / BYTES_PER_STEP) as u64
         }
         "String.chars"
         | "String.split"
         | "String.lines"
         | "check.std.Json.parse"
         | "check.std.Data.parse" => len as u64,
-        _ => (len / COPIED_PER_STEP) as u64,
+        _ => (len / BYTES_READ_PER_STEP) as u64,
     }
 }
 

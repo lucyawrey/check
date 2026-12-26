@@ -777,6 +777,26 @@ func add() -> Int {\n  score.n += lives\n  let f = func() => score.n\n  f()\n}",
 }
 
 #[test]
+fn part_of_a_shared_class_const_or_result_can_be_changed_in_place() {
+    let src = "shared class Bag(var n: Int, var items: List<Int> = [1, 2])
+enum Game {\n  A\n  const store = Bag(0)\n}
+const bag = Bag(4)\nvar log = \"\"
+func note(s: String) -> Int {\n  log += s\n  1\n}
+func get() -> Bag {\n  log += \"get \"\n  bag\n}
+func twice(ref x: Int) { x *= 2 }
+func mix(a: Int, ref x: Int, b: Int) { x += a * 10 + b }
+const n = {\n  Game.store.n += 1\n  Game.store.n\n}
+Game.store.n += n\nGame.store.items.push(9)\nprint(Game.store)
+twice(bag.n)\ntwice(bag.items[0])\ntwice(get().n)\nprint(bag)
+mix(note(\"a \"), get().n, note(\"b \"))\nmix(b = note(\"c \"), x = get().n, a = note(\"d \"))
+twice(get().items[note(\"e \")])\nget().items[note(\"f \")] = 7\nprint(bag)\nprint(log)";
+    assert_eq!(
+        output(src),
+        "Bag(n = 2, items = [1, 2, 9])\nBag(n = 16, items = [2, 2])\nBag(n = 38, items = [2, 7])\nget a get b c get d get e get f"
+    );
+}
+
+#[test]
 fn an_empty_const_works_unused() {
     assert_eq!(output("const e = []\nconst n = None\nprint(1)"), "1");
 }
@@ -938,10 +958,17 @@ fn a_const_that_builds_something_huge_runs_out_of_steps() {
         "(0..100000000000).step(2)",
         "{\n  var t = \"xxx\"\n  for _ in 0..7 { t = t.replace(\"x\", t) }\n  t\n}",
         "{\n  var l = [0]\n  for i in 0..40000 { l.insert(0, i) }\n  l\n}",
+        "{\n  var l = (0..40000).toList()\n  while l.length() > 0 { l = l[1..] }\n  l\n}",
+        "(0..40000).toList().fold([], func(l, x) {\n  var out = l\n  out.push(x)\n  out\n})",
+        "{\n  var t = \"x\"\n  for _ in 0..20 { t += t }\n  let l = (0..1000).toList().map(func(_) => t)\n  \"{l}\"\n}",
     ] {
         let src = format!("const s = {huge}");
         assert_eq!(first_error(&src), "out_of_steps", "{huge}");
     }
+    let removals = "const s = {\n  var s = Set((0..100000).toList())\n  for i in 0..20000 {\n    s.remove(-1)\n    s.remove(99999 - i)\n  }\n  s.length()\n}\nprint(s)";
+    assert_eq!(output(removals), "80000");
+    let step = "const s = (0..100000000000).step(0)";
+    assert_eq!(first_error(step), "step_not_positive");
 
     for double in [
         "t = t + t",
