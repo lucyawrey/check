@@ -120,7 +120,7 @@ pub const BUILT_IN_METHODS: &[&str] = &[
 
 /// The step budget for consts and data values, so loading data can't hang a host.
 const DATA_BUDGET: u64 = 10_000_000;
-const BYTES_PER_STEP: usize = 32;
+pub(crate) const COPIED_PER_STEP: usize = 32;
 const HOST_FUNCTIONS: &str = "check.cli.";
 
 pub fn run(
@@ -604,11 +604,10 @@ impl Interpreter<'_> {
                 steps.push(Step::Index(key, e.span));
                 Ok(root)
             }
-            ExprKind::Name(name) if self.slot(name).is_none() && self.consts.contains_key(name) => {
-                let value = self.resolved(&Resolved::Const(name.clone()), &[], e.span)?;
-                Ok(Root::Value(value))
-            }
-            ExprKind::Name(name) => Ok(self.root(name)),
+            ExprKind::Name(name) => match self.info.resolved.get(&e.id) {
+                Some(r @ Resolved::Const(_)) => Ok(Root::Value(self.resolved(r, &[], e.span)?)),
+                _ => Ok(self.root(name)),
+            },
             ExprKind::This => Ok(self.root("this")),
             _ => Ok(Root::Value(self.expr(e)?)),
         }
@@ -629,9 +628,7 @@ impl Interpreter<'_> {
         let slot = match root {
             Root::Var(name) => match self.slot(name) {
                 Some(slot) => slot,
-                None => {
-                    return internal(&format!("no variable `{name}` to write"), Span::default());
-                }
+                None => return self.no_variable(name, Span::default()),
             },
             Root::Value(v) => v,
         };
@@ -1249,9 +1246,16 @@ impl Interpreter<'_> {
 
     fn spend_on_text(&mut self, value: &Value, span: Span) -> Result<(), Flow> {
         match value {
-            Value::Str(text) => self.spend((text.len() / BYTES_PER_STEP) as u64, span),
+            Value::Str(text) => self.spend((text.len() / COPIED_PER_STEP) as u64, span),
             _ => Ok(()),
         }
+    }
+
+    fn no_variable<T>(&self, name: &str, span: Span) -> Result<T, Flow> {
+        if self.building.is_empty() {
+            return internal(&format!("no variable `{name}`"), span);
+        }
+        panic(Code::const_uses_top_level, span)
     }
 
     fn no_io_in_consts(&self, name: &str, span: Span) -> Result<(), Flow> {
@@ -1556,7 +1560,7 @@ impl Interpreter<'_> {
             }
             ExprKind::Name(name) => match self.lookup(name) {
                 Some(v) => Ok(uncell(v)),
-                None => internal(&format!("no variable `{name}`"), expr.span),
+                None => self.no_variable(name, expr.span),
             },
             ExprKind::SharedOf(x) => self.shared_of(x),
             ExprKind::As(value, _, is_result) => {
@@ -2169,6 +2173,9 @@ impl Interpreter<'_> {
             if let Some(this) = this {
                 values.insert(0, this);
             }
+            if self.budget.is_some() {
+                self.spend(host::steps(&decl.name, &values), span)?;
+            }
             let mut io = Io {
                 input: &mut *self.input,
                 output: &mut *self.output,
@@ -2176,9 +2183,7 @@ impl Interpreter<'_> {
                 runner: self.runner.as_mut().map(|r| &mut **r as &mut Runner),
                 run_error: &mut self.run_error,
             };
-            let value = f(&mut io, values, span)?;
-            self.spend_on_text(&value, span)?;
-            return Ok((value, Vec::new()));
+            return Ok((f(&mut io, values, span)?, Vec::new()));
         };
         let mut scope: HashMap<String, Value> = decl
             .params
@@ -2354,6 +2359,7 @@ impl Interpreter<'_> {
             let mut arg = values.next();
             let mut item = values.next();
             let mut out = Value::Void;
+            let mut moved = 0;
             self.write_steps(&mut root, &steps, &mut |slot| {
                 through_ref(slot, |slot| {
                     let items = match (slot, arg.take()) {
@@ -2362,6 +2368,7 @@ impl Interpreter<'_> {
                             Rc::make_mut(list)
                         }
                         (Value::Map(entries), Some(key)) => {
+                            moved = entries.len();
                             out = match Rc::make_mut(entries).shift_remove(&key) {
                                 Some(v) => Value::Some(Rc::new(v)),
                                 None => Value::None,
@@ -2374,6 +2381,7 @@ impl Interpreter<'_> {
                                 set.insert(item);
                                 Value::Void
                             } else {
+                                moved = set.len();
                                 Value::Bool(set.shift_remove(&item))
                             };
                             return Ok(());
@@ -2392,12 +2400,16 @@ impl Interpreter<'_> {
                         }
                         ("pop", _) => items.pop().map_or(Value::None, |v| Value::Some(Rc::new(v))),
                         ("removeAt", Some(Value::Int(i))) => match usize::try_from(i) {
-                            Ok(i) if i < items.len() => Value::Some(Rc::new(items.remove(i))),
+                            Ok(i) if i < items.len() => {
+                                moved = items.len() - i;
+                                Value::Some(Rc::new(items.remove(i)))
+                            }
                             _ => Value::None,
                         },
                         ("insert", Some(Value::Int(i))) => {
                             match (usize::try_from(i), item.take()) {
                                 (Ok(i), Some(v)) if i <= items.len() => {
+                                    moved = items.len() - i;
                                     items.insert(i, v);
                                     Value::Void
                                 }
@@ -2409,6 +2421,7 @@ impl Interpreter<'_> {
                     Ok(())
                 })
             })?;
+            self.spend((moved / COPIED_PER_STEP) as u64, span)?;
             return Ok(out);
         }
         let r = deref(self.expr(recv)?);

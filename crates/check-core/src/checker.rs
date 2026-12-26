@@ -298,6 +298,7 @@ struct Reader {
     current_type: Option<String>,
     current_method: Option<String>,
     scopes: Vec<HashMap<String, Var>>,
+    body: Option<Span>,
     fns: Vec<FnCtx>,
     loops: Vec<LoopCtx>,
     flow: Flow,
@@ -313,6 +314,7 @@ pub struct Checker<'s> {
     pub diags: Vec<Diagnostic>,
     pub info: Info,
     scopes: Vec<HashMap<String, Var>>,
+    body: Option<Span>,
     funcs: HashMap<String, FuncEntry>,
     fns: Vec<FnCtx>,
     loops: Vec<LoopCtx>,
@@ -418,6 +420,7 @@ pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Ve
         diags: Vec::new(),
         info: Info::default(),
         scopes: vec![HashMap::new()],
+        body: None,
         funcs: HashMap::new(),
         fns: Vec::new(),
         loops: Vec::new(),
@@ -1246,6 +1249,7 @@ impl Checker<'_> {
             current_type: self.current_type.take(),
             current_method: self.current_method.take(),
             scopes: self.scopes.split_off(1),
+            body: self.body.take(),
             fns: std::mem::take(&mut self.fns),
             loops: std::mem::take(&mut self.loops),
             flow: std::mem::take(&mut self.flow),
@@ -1263,6 +1267,7 @@ impl Checker<'_> {
         self.current_method = reader.current_method;
         self.scopes.truncate(1);
         self.scopes.extend(reader.scopes);
+        self.body = reader.body;
         self.fns = reader.fns;
         self.loops = reader.loops;
         self.flow = reader.flow;
@@ -1298,6 +1303,7 @@ impl Checker<'_> {
         let reader = self.leave_reader();
         (self.bounds, self.renamed, self.current_type) = (bounds, renamed, owner);
         self.current_method = this.is_some().then(|| name.to_string());
+        self.body = Some(decl.span);
         let mut scope = HashMap::new();
         for (p, ps) in decl.params.iter().zip(&sig.params) {
             let ty = if ps.is_rest {
@@ -1966,7 +1972,7 @@ impl Checker<'_> {
     }
 
     fn lookup(&self, name: &str) -> Option<&Var> {
-        self.scopes.iter().rev().find_map(|s| s.get(name))
+        self.scope_of(name).map(|i| &self.scopes[i][name])
     }
 
     /// Records a read of `name` in every lambda it comes from outside of.
@@ -1982,11 +1988,25 @@ impl Checker<'_> {
     }
 
     fn scope_of(&self, name: &str) -> Option<usize> {
-        self.scopes.iter().rposition(|s| s.contains_key(name))
+        let i = self.scopes.iter().rposition(|s| s.contains_key(name))?;
+        (i > 0 || !self.sees_const_instead(name)).then_some(i)
+    }
+
+    fn sees_const_instead(&self, name: &str) -> bool {
+        self.is_unit_const(name)
+            && self.body.is_some_and(|body| {
+                let var = self.scopes[0][name].span;
+                self.sources.file(body.start).base != self.sources.file(var.start).base
+            })
+    }
+
+    fn is_unit_const(&self, name: &str) -> bool {
+        self.consts.get(name).is_some_and(|c| c.owner.is_none())
     }
 
     fn lookup_mut(&mut self, name: &str) -> Option<&mut Var> {
-        self.scopes.iter_mut().rev().find_map(|s| s.get_mut(name))
+        let i = self.scope_of(name)?;
+        self.scopes[i].get_mut(name)
     }
 
     fn declare(&mut self, name: &str, span: Span, var: Var) {
@@ -2225,16 +2245,19 @@ impl Checker<'_> {
         }]
     }
 
-    fn place_name(&mut self, name: &str, span: Span) -> (Ty, Option<Code>) {
+    fn place_name(&mut self, id: NodeId, name: &str, span: Span) -> (Ty, Option<Code>) {
         if self.lookup(name).is_none()
             && let Some(owner) = &self.current_type
         {
             let key = format!("{owner}.{name}");
             if self.consts.contains_key(&key) {
+                self.info.resolved.insert(id, Resolved::Const(key.clone()));
                 return (self.const_type(&key), Some(Code::assign_to_let));
             }
         }
-        if self.lookup(name).is_none() && self.consts.get(name).is_some_and(|c| c.owner.is_none()) {
+        if self.lookup(name).is_none() && self.is_unit_const(name) {
+            let resolved = Resolved::Const(name.to_string());
+            self.info.resolved.insert(id, resolved);
             return (self.const_type(name), Some(Code::assign_to_let));
         }
         if self.is_unset(name) {
@@ -2292,12 +2315,9 @@ impl Checker<'_> {
 
     /// Whether `name` comes from outside the lambda being checked.
     fn is_captured(&self, name: &str) -> bool {
-        self.lambdas.last().is_some_and(|&(base, _)| {
-            self.scopes
-                .iter()
-                .rposition(|s| s.contains_key(name))
-                .is_none_or(|i| i < base)
-        })
+        self.lambdas
+            .last()
+            .is_some_and(|&(base, _)| self.scope_of(name).is_none_or(|i| i < base))
     }
 
     /// A place's type and error, whether it goes through a `Shared` or `shared class`, and its
@@ -2522,8 +2542,8 @@ impl Checker<'_> {
 
     fn place_path(&mut self, target: &Expr) -> (Ty, Option<Code>) {
         match &target.kind {
-            ExprKind::Name(name) => self.place_name(name, target.span),
-            ExprKind::This => self.place_name("this", target.span),
+            ExprKind::Name(name) => self.place_name(target.id, name, target.span),
+            ExprKind::This => self.place_name(target.id, "this", target.span),
             ExprKind::Field(base, name) if self.type_ref(base).is_none() => {
                 let (bt, base_err) = self.place_path(base);
                 let (bt, base_err) = match self.subst.shallow(&bt) {
@@ -3740,7 +3760,7 @@ impl Checker<'_> {
                 return self.const_type(&key);
             }
         }
-        if self.consts.get(name).is_some_and(|c| c.owner.is_none()) {
+        if self.is_unit_const(name) {
             self.info
                 .resolved
                 .insert(id, Resolved::Const(name.to_string()));

@@ -755,6 +755,30 @@ func bump() -> Int {\n  n += 1\n  n\n}\nprint(twice())\n";
             assert_eq!(errors, ["const_uses_top_level"], "{src}");
         }
     }
+    let methods = "let rate = 3\nclass V(n: Int)
+implement Comparable for V {\n  func compare(other: V) -> Ordering { rate.compare(other.n) }\n}
+implement Printable for V {\n  func toString() -> String { \"{rate}\" }\n}\n";
+    for value in ["V(1) < V(2)", "\"{V(1)}\""] {
+        let src = format!("{methods}const x = {value}");
+        assert_eq!(first_error(&src), "const_uses_top_level", "{value}");
+    }
+}
+
+#[test]
+fn a_units_functions_see_its_const_and_not_the_entrys_variable() {
+    let unit = (
+        "game/rules.check",
+        "shared class Score(var n: Int)\nprivate const lives = 3\nconst score = Score(0)
+func start() -> Int { lives }
+func add() -> Int {\n  score.n += lives\n  let f = func() => score.n\n  f()\n}",
+    );
+    let main = "import \"game/\"\nlet lives = \"x\"\nvar score = \"y\"\nprint(start())\nprint(add())\nscore += lives\nprint(score)";
+    assert_eq!(files_output(&[("main.check", main), unit]), "3\n3\nyx");
+}
+
+#[test]
+fn an_empty_const_works_unused() {
+    assert_eq!(output("const e = []\nconst n = None\nprint(1)"), "1");
 }
 
 #[test]
@@ -908,7 +932,17 @@ fn one_failing_const_gives_one_error() {
 }
 
 #[test]
-fn a_const_that_builds_a_huge_string_runs_out_of_steps() {
+fn a_const_that_builds_something_huge_runs_out_of_steps() {
+    for huge in [
+        "(0..100000000000).toList()",
+        "(0..100000000000).step(2)",
+        "{\n  var t = \"xxx\"\n  for _ in 0..7 { t = t.replace(\"x\", t) }\n  t\n}",
+        "{\n  var l = [0]\n  for i in 0..40000 { l.insert(0, i) }\n  l\n}",
+    ] {
+        let src = format!("const s = {huge}");
+        assert_eq!(first_error(&src), "out_of_steps", "{huge}");
+    }
+
     for double in [
         "t = t + t",
         "t += t",

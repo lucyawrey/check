@@ -209,7 +209,7 @@ fn const_diagnostic(failure: ConstFailure, sources: &Sources) -> Diagnostic {
     let at = spans.iter().position(in_value);
     let span = at.map_or(value, |i| spans[i]);
     spans.truncate(at.unwrap_or(spans.len()));
-    spans.retain(|s| !modules::is_std_file(sources.locate(s.start).0));
+    spans.retain(|s| *s != Span::default() && !modules::is_std_file(sources.locate(s.start).0));
     let mut d = Diagnostic::error(panic.code, span);
     d.detail = match panic.reason.as_deref().and_then(expect_values) {
         Some((expected, actual)) if panic.code == Code::expect_failed => Some(format!(

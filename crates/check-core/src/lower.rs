@@ -1483,18 +1483,13 @@ impl<'a> Lowerer<'a> {
     }
 
     fn place(&mut self, e: &'a ast::Expr) -> Lowered<Place> {
-        let is_const = matches!(self.info.resolved.get(&e.id), Some(Resolved::Const(_)));
+        if let Some(Resolved::Const(key)) = self.info.resolved.get(&e.id) {
+            let value = self.const_read(key, e.span)?;
+            return self.temp_place(value);
+        }
         match &e.kind {
-            _ if is_const => {
-                let value = self.expr(e)?;
-                self.temp_place(value)
-            }
             Ast::Name(name) => match self.lookup(name) {
                 Some(root) => Ok(uncell_place(self.root_place(root))),
-                None if self.consts.contains_key(name.as_str()) => {
-                    let value = self.const_read(name, e.span)?;
-                    self.temp_place(value)
-                }
                 None => unsupported(e.span),
             },
             Ast::This => match self.this {
@@ -2733,7 +2728,7 @@ impl<'a> Lowerer<'a> {
                         ty = Ty::maybe(ty);
                     }
                 }
-                let ty = self.supported(&ty, span)?;
+                let ty = self.supported(&settled(ty), span)?;
                 let id = self.ids.len() + 1;
                 self.ids.insert(format!("const {key}"), id);
                 self.globals.extend([ty, Ty::Int]);
