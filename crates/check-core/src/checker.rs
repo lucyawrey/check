@@ -27,6 +27,7 @@ pub enum Resolved {
     /// A method found at run time from the receiver's type, for interface and `T` receivers.
     Dynamic {
         interface_method: String,
+        interface_args: HashMap<String, Ty>,
         advances_iterator: bool,
     },
 }
@@ -302,6 +303,7 @@ pub struct Checker<'s> {
     flow: Flow,
     body_writes: HashSet<String>,
     in_try: bool,
+    in_default: bool,
     json: bool,
     pure_data: bool,
     unwrapped: HashMap<NodeId, Ty>,
@@ -401,6 +403,7 @@ pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Ve
         flow: Flow::default(),
         body_writes: HashSet::new(),
         in_try: false,
+        in_default: false,
         json: false,
         pure_data: false,
         unwrapped: HashMap::new(),
@@ -458,6 +461,13 @@ pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Ve
         .flat_map(|m| m.values_mut())
     {
         *ty = checker.subst.resolve(ty);
+    }
+    for resolved in checker.info.resolved.values_mut() {
+        if let Resolved::Dynamic { interface_args, .. } = resolved {
+            for ty in interface_args.values_mut() {
+                *ty = checker.subst.resolve(ty);
+            }
+        }
     }
     for looped in checker.info.iterator_loops.values_mut() {
         looped.item = checker.subst.resolve(&looped.item);
@@ -552,7 +562,7 @@ impl Checker<'_> {
         let own_methods = self.check_impls();
         for (default, ty, owner) in std::mem::take(&mut self.defaults) {
             self.current_type = owner;
-            let actual = self.expr(&default, Some(&ty));
+            let actual = self.default(&default, Some(&ty));
             self.subsume(default.id, &actual, &ty);
         }
         self.current_type = None;
@@ -717,6 +727,9 @@ impl Checker<'_> {
             let params = self.param_sigs(&m.params);
             let ret = Some(m.ret.as_ref().map_or(Ty::Void, |t| self.type_from(t)));
             self.bounds = inner;
+            let types = params.iter().map(|p| p.ty.clone()).collect();
+            let ret_type = ret.clone().unwrap_or(Ty::Void);
+            (self.info.types).insert(m.id, Ty::Func(types, Box::new(ret_type)));
             methods.push((short, Sig { params, ret }, m.body.is_some()));
             if m.body.is_some() {
                 self.declare_func(m, Some((this.clone(), false)), Some(&i.name));
@@ -991,7 +1004,7 @@ impl Checker<'_> {
             let ty = match (&p.ty, &p.default) {
                 (Some(t), _) => self.type_from(t),
                 (None, Some(default)) if p.is_rest => {
-                    let t = self.expr(default, None);
+                    let t = self.default(default, None);
                     self.resolve(&t)
                 }
                 (None, Some(_)) => self.subst.fresh(),
@@ -1031,6 +1044,13 @@ impl Checker<'_> {
         params
     }
 
+    fn default(&mut self, default: &Expr, expected: Option<&Ty>) -> Ty {
+        self.in_default = true;
+        let ty = self.expr(default, expected);
+        self.in_default = false;
+        ty
+    }
+
     fn const_type(&mut self, key: &str) -> Ty {
         let entry = self.consts.get_mut(key).expect("const");
         match entry.state {
@@ -1051,6 +1071,7 @@ impl Checker<'_> {
         }
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
         let saved_type = std::mem::replace(&mut self.current_type, owner);
+        let saved_default = std::mem::replace(&mut self.in_default, false);
         let declared = decl.ty.as_ref().map(|t| self.type_from(t));
         let actual = self.expr(&decl.value, declared.as_ref());
         let ty = match declared {
@@ -1062,6 +1083,7 @@ impl Checker<'_> {
         };
         self.scopes = saved_scopes;
         self.current_type = saved_type;
+        self.in_default = saved_default;
         self.json = saved_json;
         self.pure_data = saved_pure;
         // Runs after typing, which records what each call and name resolved to.
@@ -1749,11 +1771,10 @@ impl Checker<'_> {
             };
             for (want, map) in &wants {
                 let ok = sig.params.len() == want.params.len()
-                    && sig
-                        .params
-                        .iter()
-                        .zip(&want.params)
-                        .all(|(a, b)| self.subst.unify(&a.ty, &b.ty.substitute(map)))
+                    && sig.params.iter().zip(&want.params).all(|(a, b)| {
+                        (a.is_rest, a.is_ref, a.sharing) == (b.is_rest, b.is_ref, b.sharing)
+                            && self.subst.unify(&a.ty, &b.ty.substitute(map))
+                    })
                     && self.conforms(
                         sig.ret.as_ref().unwrap_or(&Ty::Void),
                         &want.ret.clone().unwrap_or(Ty::Void).substitute(map),
@@ -3807,7 +3828,10 @@ impl Checker<'_> {
     /// Records what a `try` passes up, or reports why the function can't pass it up.
     fn try_fails(&mut self, fails: Fails, operand: &Expr, span: Span) -> bool {
         let Some(ctx) = self.fns.last() else {
-            return true;
+            if self.in_default {
+                self.error(Code::try_outside_failable, span);
+            }
+            return !self.in_default;
         };
         let declared = ctx.declared.as_ref().map(|d| self.subst.shallow(d));
         let passes = match declared {
@@ -4352,7 +4376,7 @@ impl Checker<'_> {
     }
 
     /// A method an interface, or a `T`'s bounds, declare: where to find it and its signature.
-    fn interface_method(&self, ty: &Ty, name: &str) -> Option<(String, Sig)> {
+    fn interface_method(&self, ty: &Ty, name: &str) -> Option<(String, HashMap<String, Ty>, Sig)> {
         self.interfaces_of(ty).into_iter().find_map(|i| {
             let Ty::Named(iface, args) = i else {
                 return None;
@@ -4371,7 +4395,7 @@ impl Checker<'_> {
                     .collect(),
                 ret: sig.ret.as_ref().map(|r| r.substitute(&map)),
             };
-            Some((format!("{iface}.{name}"), sig))
+            Some((format!("{iface}.{name}"), map, sig))
         })
     }
 
@@ -4489,7 +4513,9 @@ impl Checker<'_> {
             recv_ty = self.subst.shallow(&inner);
         }
         if self.is_interface(&recv_ty) || matches!(recv_ty, Ty::Param(_)) {
-            let Some((interface_method, sig)) = self.interface_method(&recv_ty, name) else {
+            let Some((interface_method, interface_args, sig)) =
+                self.interface_method(&recv_ty, name)
+            else {
                 return self.unknown_method(args, span);
             };
             self.match_args(&sig.params, args, span);
@@ -4503,6 +4529,7 @@ impl Checker<'_> {
                 id,
                 Resolved::Dynamic {
                     interface_method,
+                    interface_args,
                     advances_iterator,
                 },
             );

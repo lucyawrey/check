@@ -26,11 +26,18 @@ struct Instance<'a> {
 }
 
 #[derive(Clone)]
-struct Dispatcher {
+struct Declared<'a> {
+    decl: &'a FuncDecl,
+    type_args: HashMap<String, Ty>,
+}
+
+#[derive(Clone)]
+struct Dispatcher<'a> {
     id: FuncId,
     interface: Ty,
     method: String,
-    params: Vec<Ty>,
+    declared: Option<Declared<'a>>,
+    params: Vec<Option<Ty>>,
     ret: Ty,
     advances_iterator: bool,
     implementers_built: usize,
@@ -59,7 +66,7 @@ struct Lowerer<'a> {
     interfaces: HashMap<&'a str, &'a InterfaceDecl>,
     concrete: Vec<Ty>,
     type_ids: HashMap<String, usize>,
-    dispatchers: Vec<Dispatcher>,
+    dispatchers: Vec<Dispatcher<'a>>,
     to_string: HashMap<String, FuncId>,
     printed: Vec<Ty>,
     consts: HashMap<String, &'a ast::Expr>,
@@ -252,13 +259,13 @@ fn lower_roots<'a>(
             funcs[id] = Some(func);
             continue;
         }
+        lowerer.scopes = vec![globals.clone()];
         let Some(instance) = lowerer.pending.pop() else {
             if lowerer.finish_interfaces()? {
                 continue;
             }
             break;
         };
-        lowerer.scopes = vec![globals.clone()];
         let id = instance.id;
         funcs[id] = Some(lowerer.func(instance)?);
     }
@@ -727,7 +734,7 @@ impl<'a> Lowerer<'a> {
                     (self.info.implements.get(name)).is_some_and(|i| i.contains_key(PRINTABLE));
                 if self.interfaces.contains_key(name.as_str()) {
                     if printable || name == PRINTABLE {
-                        let id = self.dispatcher(ty, "toString", Vec::new(), Ty::Str, false);
+                        let id = self.dispatcher(ty, "toString", None, Vec::new(), Ty::Str, false);
                         self.to_string.insert(shown, id);
                         return Ok(());
                     }
@@ -804,15 +811,113 @@ impl<'a> Lowerer<'a> {
         Ok(self.func_id(decl, decl.id, Some(ty.clone()), span)?.0)
     }
 
+    fn returned_ty(
+        &mut self,
+        decl: &FuncDecl,
+        type_args: &HashMap<String, Ty>,
+        span: Span,
+    ) -> Lowered<Ty> {
+        let Some(Ty::Func(_, ret)) = self.info.types.get(&decl.id) else {
+            unreachable!("a function's type is a function type");
+        };
+        self.supported(&settled(ret.substitute(type_args)), span)
+    }
+
+    fn method_call(
+        &mut self,
+        ty: &Ty,
+        name: &str,
+        args: Vec<Arg>,
+        ret: &Ty,
+        span: Span,
+    ) -> Lowered<Expr> {
+        let Some(decl) = self.method_decl(ty, name).filter(|d| d.body.is_some()) else {
+            return unsupported(span);
+        };
+        let (id, type_args) = self.func_id(decl, decl.id, Some(ty.clone()), span)?;
+        let own_ret = self.returned_ty(decl, &type_args, span)?;
+        self.as_declared(expr(own_ret, span, ExprKind::Call(id, args)), ret)
+    }
+
+    fn as_declared(&mut self, value: Expr, declared: &Ty) -> Lowered<Expr> {
+        match self.boxes(&value.ty, declared) {
+            true => self.boxed_as(value, declared),
+            false => Ok(retyped(value, declared.clone())),
+        }
+    }
+
+    fn boxes(&self, ty: &Ty, declared: &Ty) -> bool {
+        match (ty, declared) {
+            (Ty::List(a), Ty::List(b)) | (Ty::Maybe(a), Ty::Maybe(b)) => self.boxes(a, b),
+            (Ty::Void | Ty::Never, _) => false,
+            (Ty::Named(name, _), _) if name != MAP && name != SET => false,
+            (_, Ty::Named(name, _)) => self.interfaces.contains_key(name.as_str()),
+            _ => false,
+        }
+    }
+
+    fn with_own_defaults(
+        &mut self,
+        given: Vec<Option<Arg>>,
+        declared: &Declared<'a>,
+        ty: &Ty,
+        name: &str,
+        span: Span,
+    ) -> Lowered<Vec<Arg>> {
+        let Some(decl) = self.method_decl(ty, name) else {
+            return unsupported(span);
+        };
+        let (_, type_args) = self.func_id(decl, decl.id, Some(ty.clone()), span)?;
+        let (own_params, tys) = self.params_of(decl, &type_args);
+        let versions = [
+            (own_params, &type_args),
+            (&declared.decl.params[..], &declared.type_args),
+        ];
+        self.with_defaults(given, &versions, &tys, span)
+    }
+
+    fn with_defaults(
+        &mut self,
+        given: Vec<Option<Arg>>,
+        versions: &[(&'a [Param], &HashMap<String, Ty>)],
+        tys: &[Ty],
+        span: Span,
+    ) -> Lowered<Vec<Arg>> {
+        let mut args = Vec::new();
+        for (i, arg) in given.into_iter().enumerate() {
+            if let Some(arg) = arg {
+                args.push(arg);
+                continue;
+            }
+            let param = &versions[0].0[i];
+            let default = (versions.iter())
+                .find_map(|(params, type_args)| Some((params[i].default.as_ref()?, *type_args)));
+            let value = match default {
+                Some((default, type_args)) => self.default(default, type_args)?,
+                None if param.is_rest => expr(tys[i].clone(), span, ExprKind::List(Vec::new())),
+                None => return unsupported(span),
+            };
+            args.push(Arg::Value(match param.is_shared {
+                true => self.boxed_cell(value),
+                false => value,
+            }));
+        }
+        Ok(args)
+    }
+
     fn dispatcher(
         &mut self,
         interface: &Ty,
         name: &str,
-        params: Vec<Ty>,
+        declared: Option<Declared<'a>>,
+        params: Vec<Option<Ty>>,
         ret: Ty,
         advances_iterator: bool,
     ) -> FuncId {
-        let key = format!("dispatch {}.{name}", Show(interface));
+        let given: String = (params.iter())
+            .map(|p| if p.is_some() { '+' } else { '-' })
+            .collect();
+        let key = format!("dispatch {}.{name} {given}", Show(interface));
         if let Some(&id) = self.ids.get(&key) {
             return id;
         }
@@ -822,6 +927,7 @@ impl<'a> Lowerer<'a> {
             id,
             interface: interface.clone(),
             method: name.to_string(),
+            declared,
             params,
             ret,
             advances_iterator,
@@ -857,10 +963,11 @@ impl<'a> Lowerer<'a> {
         Ok(changed)
     }
 
-    fn build_dispatcher(&mut self, dispatcher: Dispatcher) -> Lowered<Func> {
+    fn build_dispatcher(&mut self, dispatcher: Dispatcher<'a>) -> Lowered<Func> {
         let Dispatcher {
             interface,
             method: name,
+            declared,
             params,
             ret,
             advances_iterator,
@@ -871,9 +978,9 @@ impl<'a> Lowerer<'a> {
         let Ty::Named(iface_name, iface_args) = &interface else {
             unreachable!("an interface is named");
         };
-        let mut locals = vec![interface.clone()];
-        locals.extend(params);
-        let param_count = locals.len();
+        self.locals = vec![interface.clone()];
+        self.locals.extend(params.iter().flatten().cloned());
+        let param_count = self.locals.len();
         let mut chain = expr(Ty::Never, span, ExprKind::Unreachable);
         for c in self.implementers_of(iface_name) {
             if self.interface_args(&c, iface_name).as_ref() != Some(iface_args) {
@@ -899,19 +1006,17 @@ impl<'a> Lowerer<'a> {
                     uncell(expr(ty, span, kind))
                 }
                 _ if advances_iterator && self.changes_this(&inner, name) => {
-                    let id = self.method_instance(&inner, name, span)?;
-                    let (held, item) = (locals.len(), locals.len() + 1);
-                    locals.extend([c.clone(), ret.clone()]);
+                    let (held, item) = (self.local(c.clone()), self.local(ret.clone()));
                     let mut place = Place {
                         root: Root::Local(held),
                         root_ty: c.clone(),
                         steps: Vec::new(),
                     };
                     if inner != c {
-                        place.steps.push((Step::Field(0), inner));
+                        place.steps.push((Step::Field(0), inner.clone()));
                     }
                     let before = Box::new(retyped(this.clone(), c.clone()));
-                    let next = expr(ret.clone(), span, ExprKind::Call(id, vec![Arg::Ref(place)]));
+                    let next = self.method_call(&inner, name, vec![Arg::Ref(place)], &ret, span)?;
                     let after = Box::new(expr(interface.clone(), span, ExprKind::Local(held)));
                     let steps = vec![
                         expr(Ty::Void, span, ExprKind::Let(held, before)),
@@ -922,12 +1027,22 @@ impl<'a> Lowerer<'a> {
                     expr(ret.clone(), span, ExprKind::Block(steps))
                 }
                 _ => {
-                    let id = self.method_instance(&inner, name, span)?;
+                    let mut locals = 1..param_count;
+                    let given = (params.iter())
+                        .map(|ty| {
+                            let ty = ty.clone()?;
+                            let local = ExprKind::Local(locals.next()?);
+                            Some(Arg::Value(expr(ty, span, local)))
+                        })
+                        .collect();
                     let mut call_args = vec![Arg::Value(value)];
-                    for (i, ty) in locals[..param_count].iter().enumerate().skip(1) {
-                        call_args.push(Arg::Value(expr(ty.clone(), span, ExprKind::Local(i))));
-                    }
-                    expr(ret.clone(), span, ExprKind::Call(id, call_args))
+                    call_args.extend(match &declared {
+                        Some(declared) => {
+                            self.with_own_defaults(given, declared, &inner, name, span)?
+                        }
+                        None => given.into_iter().flatten().collect(),
+                    });
+                    self.method_call(&inner, name, call_args, &ret, span)?
                 }
             };
             let type_id = self.type_ids[&Show(&c).to_string()];
@@ -939,9 +1054,9 @@ impl<'a> Lowerer<'a> {
             name: format!("dispatch {}.{name}", Show(&interface)),
             params: param_count,
             refs: advances_iterator.then_some(0).into_iter().collect(),
-            locals,
+            locals: std::mem::take(&mut self.locals),
+            body: expr(ret.clone(), span, ExprKind::Block(vec![chain])),
             ret,
-            body: chain,
             captures: None,
         })
     }
@@ -1710,7 +1825,8 @@ impl<'a> Lowerer<'a> {
                 if let Ty::Named(iface, _) = &base.ty
                     && self.interfaces.contains_key(iface.as_str())
                 {
-                    let id = self.dispatcher(&base.ty, name, Vec::new(), self.ty(e.id), false);
+                    let id =
+                        self.dispatcher(&base.ty, name, None, Vec::new(), self.ty(e.id), false);
                     return Ok(ExprKind::Call(id, vec![Arg::Value(base)]));
                 }
                 match self.field_index(&base.ty, name) {
@@ -2367,23 +2483,30 @@ impl<'a> Lowerer<'a> {
         };
         let recv_ty = self.supported(&recv_ty, recv.span)?;
         let recv_ty = shared_inner(&recv_ty).cloned().unwrap_or(recv_ty);
-        let (interface_method, advances_iterator) = match self.info.resolved.get(&e.id) {
+        let (declared, advances_iterator) = match self.info.resolved.get(&e.id) {
             Some(Resolved::Dynamic {
                 interface_method,
+                interface_args,
                 advances_iterator,
-            }) => (Some(interface_method), *advances_iterator),
+            }) => {
+                let type_args = (interface_args.iter())
+                    .map(|(p, ty)| (p.clone(), settled(ty.substitute(&self.type_args))))
+                    .collect();
+                let decl = self.decls[interface_method.as_str()];
+                (Some(Declared { decl, type_args }), *advances_iterator)
+            }
             _ => (None, false),
         };
         let recv_ty = match (&recv.kind, recv_ty) {
             (Ast::Index(..), Ty::Maybe(elem)) if advances_iterator => *elem,
             (_, recv_ty) => recv_ty,
         };
-        if let Some(interface_method) = interface_method {
+        if let Some(declared) = &declared {
             if let Ty::Named(iface, _) = &recv_ty
                 && self.interfaces.contains_key(iface.as_str())
             {
-                let decl = self.decls[interface_method.as_str()];
-                return self.dispatch_call(e, recv, &recv_ty, decl, advances_iterator, args);
+                let declared = declared.clone();
+                return self.dispatch_call(e, recv, &recv_ty, declared, advances_iterator, args);
             }
             decl = self.method_decl(&recv_ty, name);
         }
@@ -2411,12 +2534,24 @@ impl<'a> Lowerer<'a> {
         };
         let lets = std::mem::take(&mut self.place_lets);
         let (id, type_args) = self.func_id(decl, e.id, Some(this_ty), e.span)?;
-        let params = self.params_of(decl, &type_args);
-        let (mut prelude, rest) = self.args(params, args, &type_args, e.span)?;
+        let own_params = self.params_of(decl, &type_args);
+        let (mut prelude, rest) = match &declared {
+            Some(declared) => {
+                let (params, tys) = self.params_of(declared.decl, &declared.type_args);
+                let (prelude, given) = self.given_args(params, &tys, args, e.span)?;
+                let versions = [(own_params.0, &type_args), (params, &declared.type_args)];
+                let args = self.with_defaults(given, &versions, &tys, e.span)?;
+                (prelude, args)
+            }
+            None => self.args(own_params, args, &type_args, e.span)?,
+        };
         let this = self.after_lets(this, lets, &mut prelude);
         let mut lowered = vec![this];
         lowered.extend(rest);
-        Ok(self.sequenced_call(e, prelude, id, lowered))
+        let ret = self.returned_ty(decl, &type_args, e.span)?;
+        let call = expr(ret, e.span, ExprKind::Call(id, lowered));
+        let call = self.as_declared(call, &self.ty(e.id))?;
+        Ok(sequenced(prelude, call))
     }
 
     fn after_lets(&mut self, this: Arg, lets: Vec<Expr>, prelude: &mut Vec<Expr>) -> Arg {
@@ -2449,22 +2584,22 @@ impl<'a> Lowerer<'a> {
         };
         let (id, this) = if interface {
             let advances_iterator = name == "next";
-            let id = self.dispatcher(&ty, name, Vec::new(), ret.clone(), advances_iterator);
+            let id = self.dispatcher(&ty, name, None, Vec::new(), ret.clone(), advances_iterator);
             let this = match advances_iterator {
                 true => Arg::Ref(receiver),
                 false => Arg::Value(self.read_place(receiver, span)),
             };
             (id, this)
         } else if self.changes_this(&ty, name) {
-            (self.method_instance(&ty, name, span)?, Arg::Ref(receiver))
+            return self.method_call(&ty, name, vec![Arg::Ref(receiver)], &ret, span);
         } else {
             let Some(decl) = self.method_decl(&ty, name) else {
                 return unsupported(span);
             };
             let value = self.read_place(receiver, span);
             let value = self.default_receiver(decl, value)?;
-            let id = self.method_instance(&value.ty, name, span)?;
-            (id, Arg::Value(value))
+            let ty = value.ty.clone();
+            return self.method_call(&ty, name, vec![Arg::Value(value)], &ret, span);
         };
         Ok(expr(ret, span, ExprKind::Call(id, vec![this])))
     }
@@ -2474,7 +2609,7 @@ impl<'a> Lowerer<'a> {
         e: &'a ast::Expr,
         recv: &'a ast::Expr,
         recv_ty: &Ty,
-        decl: &'a FuncDecl,
+        declared: Declared<'a>,
         advances_iterator: bool,
         args: &'a [ast::Arg],
     ) -> Lowered<ExprKind> {
@@ -2483,20 +2618,24 @@ impl<'a> Lowerer<'a> {
             false => Arg::Value(deref(self.recv_value(recv)?)),
         };
         let lets = std::mem::take(&mut self.place_lets);
-        let params = self.params_of(decl, &HashMap::new());
-        let (mut prelude, rest) = self.args(params, args, &HashMap::new(), e.span)?;
+        let decl = declared.decl;
+        let (params, tys) = self.params_of(decl, &declared.type_args);
+        let (mut prelude, rest) = self.given_args(params, &tys, args, e.span)?;
         let this = self.after_lets(this, lets, &mut prelude);
         let mut params = Vec::new();
         for arg in &rest {
             match arg {
-                Arg::Value(v) => params.push(v.ty.clone()),
-                Arg::Ref(_) => return unsupported(e.span),
+                Some(Arg::Value(v)) => params.push(Some(v.ty.clone())),
+                Some(Arg::Ref(_)) => return unsupported(e.span),
+                None => params.push(None),
             }
         }
         let name = decl.name.rsplit('.').next().expect("a method's key");
-        let id = self.dispatcher(recv_ty, name, params, self.ty(e.id), advances_iterator);
+        let ret = self.ty(e.id);
+        let declared = Some(declared);
+        let id = self.dispatcher(recv_ty, name, declared, params, ret, advances_iterator);
         let mut lowered = vec![this];
-        lowered.extend(rest);
+        lowered.extend(rest.into_iter().flatten());
         Ok(self.sequenced_call(e, prelude, id, lowered))
     }
 
@@ -2547,8 +2686,8 @@ impl<'a> Lowerer<'a> {
         let ordering = Ty::Named(ORDERING.to_string(), Vec::new());
         let id = match &l.ty {
             Ty::Named(n, _) if self.interfaces.contains_key(n.as_str()) => {
-                let params = vec![r.ty.clone()];
-                self.dispatcher(&l.ty, "compare", params, ordering.clone(), false)
+                let params = vec![Some(r.ty.clone())];
+                self.dispatcher(&l.ty, "compare", None, params, ordering.clone(), false)
             }
             ty => self.method_instance(&ty.clone(), "compare", span)?,
         };
@@ -4041,11 +4180,11 @@ impl<'a> Lowerer<'a> {
         let span = value.span;
         match (value.ty.clone(), target) {
             (ty, _) if ty == *target => Ok(value),
-            (Ty::Maybe(_), Ty::Maybe(inner)) => {
+            (Ty::Maybe(own), Ty::Maybe(inner)) => {
                 let (bind, read) = self.subject(value);
                 let is_some = expr(Ty::Bool, span, ExprKind::IsSome(Box::new(read.clone())));
                 let test = expr(Ty::Bool, span, ExprKind::Seq(vec![bind, is_some]));
-                let item = expr(*inner.clone(), span, ExprKind::Unwrap(Box::new(read)));
+                let item = expr(*own, span, ExprKind::Unwrap(Box::new(read)));
                 let item = some(self.boxed_as(item, inner)?);
                 let none = expr(target.clone(), span, ExprKind::None);
                 let kind = ExprKind::If(Box::new(test), Box::new(item), Some(Box::new(none)));
@@ -4116,6 +4255,18 @@ impl<'a> Lowerer<'a> {
         type_args: &HashMap<String, Ty>,
         span: Span,
     ) -> Lowered<(Vec<Expr>, Vec<Arg>)> {
+        let (prelude, given) = self.given_args(params, &tys, args, span)?;
+        let args = self.with_defaults(given, &[(params, type_args)], &tys, span)?;
+        Ok((prelude, args))
+    }
+
+    fn given_args(
+        &mut self,
+        params: &'a [Param],
+        tys: &[Ty],
+        args: &'a [ast::Arg],
+        span: Span,
+    ) -> Lowered<(Vec<Expr>, Vec<Option<Arg>>)> {
         let mut prelude = Vec::new();
         let mut flat: Vec<(Option<String>, Given<'a>)> = Vec::new();
         for arg in args {
@@ -4160,7 +4311,8 @@ impl<'a> Lowerer<'a> {
             }
         }
         let mut early: Vec<Option<Arg>> = vec![None; params.len()];
-        if order.windows(2).any(|w| w[0] > w[1]) {
+        let in_order = order.iter().copied().eq(0..order.len());
+        if !in_order {
             for i in order {
                 let value = given[i].take().expect("a given argument");
                 let value = match self.given_arg(&params[i], value)? {
@@ -4195,9 +4347,9 @@ impl<'a> Lowerer<'a> {
         let mut lowered = Vec::new();
         for ((param, value), early) in params.iter().zip(given).zip(early) {
             lowered.push(match (value, early) {
-                (_, Some(early)) => early,
-                (Some(value), None) => self.given_arg(param, value)?,
-                (None, _) if param.is_rest && (!rest.is_empty() || param.default.is_none()) => {
+                (_, Some(early)) => Some(early),
+                (Some(value), None) => Some(self.given_arg(param, value)?),
+                (None, _) if param.is_rest && !rest.is_empty() => {
                     let ty = tys[lowered.len()].clone();
                     let mut values = Vec::new();
                     for value in std::mem::take(&mut rest) {
@@ -4206,16 +4358,9 @@ impl<'a> Lowerer<'a> {
                             Arg::Ref(_) => return unsupported(span),
                         }
                     }
-                    Arg::Value(expr(ty, span, ExprKind::List(values)))
+                    Some(Arg::Value(expr(ty, span, ExprKind::List(values))))
                 }
-                (None, _) => match &param.default {
-                    Some(default) if param.is_shared => {
-                        let value = self.default(default, type_args)?;
-                        Arg::Value(self.boxed_cell(value))
-                    }
-                    Some(default) => Arg::Value(self.default(default, type_args)?),
-                    None => return unsupported(span),
-                },
+                (None, _) => None,
             });
         }
         Ok((prelude, lowered))

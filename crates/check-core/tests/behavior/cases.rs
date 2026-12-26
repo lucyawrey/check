@@ -5237,3 +5237,164 @@ for i in Bad(0) { print(i) }";
     assert!(text.contains("test.check:3:30"), "{text}");
     assert!(text.contains("at test.check:5:10"), "{text}");
 }
+
+#[test]
+fn a_call_through_an_interface_uses_the_classs_default_then_the_interfaces() {
+    let src = "interface Shape { func scaled(by: Int = 2) -> Int }
+class Own(n: Int)
+implement Shape for Own { func scaled(by: Int = 10) -> Int { this.n * by } }
+class Plain(n: Int)
+implement Shape for Plain { func scaled(factor: Int) -> Int { this.n * factor } }
+func show<T: Shape>(shape: T) { print(\"{shape.scaled()} {shape.scaled(3)} {shape.scaled(by = 4)}\") }
+let shapes: Shape[] = [Own(1), Plain(1)]
+for s in shapes { print(\"{s.scaled()} {s.scaled(3)} {s.scaled(by = 4)}\") }
+for s in shapes { show(s) }
+show(Own(1))
+show(Plain(1))
+print(Own(1).scaled())";
+    let both = "10 3 4\n2 3 4";
+    assert_eq!(output(src), format!("{both}\n{both}\n{both}\n10"));
+    let required = "interface Shape { func scaled(by: Int) -> Int }
+class Own(n: Int)
+implement Shape for Own { func scaled(by: Int = 10) -> Int { this.n * by } }
+let s: Shape = Own(1)
+s.scaled()";
+    assert_eq!(first_error(required), "wrong_arguments");
+}
+
+#[test]
+fn an_interface_methods_defaults_can_use_its_type_parameters_and_rest_arguments() {
+    let src = "interface Maker<T> { func make(last: T? = None, ...more: T[]) -> T[] }
+class Numbers(x: Int)
+implement Maker<Int> for Numbers {
+  func make(last: Int?, ...more: Int[] = [8, 9]) -> Int[] { [this.x, last ?? 0, more.length()] }
+}
+class Words(x: String)
+implement Maker<String> for Words {
+  func make(last: String? = Some(\"own\"), ...more: String[]) -> String[] { [this.x, last ?? \"\"] }
+}
+func made<M: Maker<Int>>(maker: M) -> Int[] { maker.make() }
+let numbers: Maker<Int> = Numbers(1)
+let words: Maker<String> = Words(\"w\")
+print(numbers.make())
+print(numbers.make(Some(5), 6))
+print(made(Numbers(2)))
+print(words.make())";
+    assert_eq!(
+        output(src),
+        "[1, 0, 2]\n[1, 5, 1]\n[2, 0, 2]\n[\"w\", \"own\"]"
+    );
+}
+
+#[test]
+fn defaults_run_after_the_given_arguments() {
+    let src = "func loud(n: Int) -> Int {
+  print(n)
+  n
+}
+interface Adds { func add(a: Int = loud(1), b: Int = 2) -> Int }
+class Adder(n: Int)
+implement Adds for Adder { func add(a: Int = loud(3), b: Int) -> Int { a + b } }
+func add(a: Int = loud(1), b: Int = 2) -> Int { a + b }
+let adds: Adds = Adder(0)
+print(add(b = loud(5)))
+print(adds.add(b = loud(5)))";
+    assert_eq!(output(src), "5\n1\n6\n5\n3\n8");
+}
+
+#[test]
+fn an_implementations_rest_and_ref_parameters_must_match_the_interfaces() {
+    for (declared, own) in [
+        ("...xs: Int[]", "xs: Int"),
+        ("xs: Int", "...xs: Int[]"),
+        ("xs: Int", "ref xs: Int"),
+        ("ref xs: Int", "xs: Int"),
+        ("xs: Int", "shared xs: Int"),
+    ] {
+        let src = format!(
+            "interface Takes {{ func take({declared}) }}\nclass C(n: Int)\nimplement Takes for C {{ func take({own}) {{ print(xs) }} }}"
+        );
+        assert_eq!(
+            first_error(&src),
+            "wrong_implementation",
+            "{declared} / {own}"
+        );
+    }
+}
+
+#[test]
+fn a_method_promising_an_interface_can_return_a_built_in_type() {
+    let src = "interface Shape { func area() -> Int }
+implement Shape for Int { func area() -> Int { this * 2 } }
+implement Shape for Map<K, V> { func area() -> Int { this.length() } }
+class Square(side: Int)
+implement Shape for Square { func area() -> Int { this.side * this.side } }
+interface Source {
+  func one() -> Shape
+  func maybe() -> Shape?
+  func many() -> Shape[]
+}
+class Numbers(n: Int)
+implement Source for Numbers {
+  func one() -> Int { this.n }
+  func maybe() -> Int? { Some(this.n + 1) }
+  func many() -> Int[] { [this.n, 7] }
+}
+class Mixed(n: Int)
+implement Source for Mixed {
+  func one() -> Map<String, Int> { [\"a\" = this.n] }
+  func maybe() -> Square? { Some(Square(this.n)) }
+  func many() -> Shape[] { [1, Square(2)] }
+}
+func show<S: Source>(source: S) {
+  print(\"{source.one()} {source.one().area()} {source.maybe()} {source.many()}\")
+  if source.maybe() is Some(shape) { print(shape.area()) }
+  for shape in source.many() { print(shape.area()) }
+}
+let sources: Source[] = [Numbers(3), Mixed(4)]
+for source in sources { show(source) }
+show(Numbers(3))";
+    let numbers = "3 6 Some(4) [3, 7]\n8\n6\n14";
+    let mixed = "[\"a\" = 4] 1 Some(Square(side = 4)) [1, Square(side = 2)]\n16\n2\n4";
+    assert_eq!(output(src), format!("{numbers}\n{mixed}\n{numbers}"));
+}
+
+#[test]
+fn an_iterator_of_an_interface_can_give_a_built_in_type() {
+    let src = "interface Shape { func area() -> Int }
+implement Shape for Int { func area() -> Int { this * 2 } }
+class Down(var n: Int)
+implement Iterator<Shape> for Down {
+  func next() -> Int? {
+    if this.n == 0 { return None }
+    this.n -= 1
+    Some(this.n + 1)
+  }
+}
+for shape in Down(2) { print(shape.area()) }
+var shapes: Iterator<Shape> = Down(2)
+if shapes.next() is Some(shape) { print(shape.area()) }
+for shape in shapes { print(shape.area()) }
+let number: Int? = Some(3)
+let shape: Shape? = number
+if shape is Some(s) { print(s.area()) }";
+    assert_eq!(output(src), "4\n2\n4\n2\n6");
+}
+
+#[test]
+fn a_try_in_a_default_is_an_error_even_when_the_caller_could_pass_it_up() {
+    let half = "func half(n: Int) -> Int? { Some(n div 2) }\n";
+    for default in [
+        "func f(n: Int = try half(4)) -> Int? { n }\nprint(f())",
+        "func f(...ns: Int[] = [try half(4)]) -> Int { ns.length() }",
+        "func f(...ns = [try half(4)]) -> Int { ns.length() }",
+        "class C(n: Int = try half(4))",
+        "interface I { func f(n: Int = try half(4)) }",
+    ] {
+        let src = format!("{half}{default}");
+        assert_eq!(first_error(&src), "try_outside_failable", "{default}");
+    }
+    let lambda =
+        "func f(g: func() -> Int? = func() => Some(try half(4))) -> Int? { g() }\nprint(f())";
+    assert_eq!(output(&format!("{half}{lambda}")), "Some(2)");
+}

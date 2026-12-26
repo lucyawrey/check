@@ -3,6 +3,7 @@ use std::fmt;
 use check_syntax::copy::Text;
 
 use crate::data::Data;
+use serde::de::value::StringDeserializer;
 use serde::de::{self, IntoDeserializer, Visitor};
 
 #[derive(Debug)]
@@ -107,6 +108,10 @@ impl<'de> de::Deserializer<'de> for ValueDe {
                 field_names,
                 fields,
             }),
+            Data::Str(variant) => {
+                let variant: StringDeserializer<Error> = variant.into_deserializer();
+                visitor.visit_enum(variant)
+            }
             data => ValueDe(data).deserialize_any(visitor),
         }
     }

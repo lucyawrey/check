@@ -86,7 +86,8 @@ pub fn from_str_with_class<T: DeserializeOwned>(
 
 /// Reads a `.con` or `.cml` file into `T` without a Check class: no defaults, `init` or type
 /// checks. A constructor's name is kept only for a Rust enum, which takes it as the variant,
-/// and variants match by name as written. A `.json` file is read by `serde_json`.
+/// and variants match by name as written, bare or as a string. A `.json` file is read by
+/// `serde_json`.
 pub fn from_str_unchecked<T: DeserializeOwned>(path: &str, text: &str) -> Result<T, Error> {
     if path.ends_with(".json") {
         return serde_json::from_str(text).map_err(|e| Error::Value(serde::de::Error::custom(e)));
