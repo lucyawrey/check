@@ -10,7 +10,7 @@ use check_core::copy::Text;
 use check_core::diag::{Diagnostic, Severity, Sources, Span};
 use check_core::modules::{entry_of, is_entry_source};
 use check_core::tidy::tidy;
-use check_core::{Checked, Files, check_program};
+use check_core::{Checked, Files, check_in_editor, check_types};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
@@ -19,11 +19,11 @@ use lsp_types::notification::{
 use lsp_types::request::{CodeActionRequest, InlayHintRequest, Request as _};
 use lsp_types::{
     CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
-    DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, InlayHint, InlayHintLabel, InlayHintParams, NumberOrString, OneOf,
-    Position, PublishDiagnosticsParams, Range, ServerCapabilities, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Uri,
-    WorkspaceEdit,
+    DiagnosticRelatedInformation, DiagnosticSeverity, DidChangeTextDocumentParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, InlayHint, InlayHintLabel,
+    InlayHintParams, Location, NumberOrString, OneOf, Position, PublishDiagnosticsParams, Range,
+    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+    TextDocumentSyncSaveOptions, TextEdit, Uri, WorkspaceEdit,
 };
 
 use crate::Disk;
@@ -222,22 +222,27 @@ impl Server {
 
     /// Checks the program `path` belongs to into `done` unless it's there, and returns its key.
     /// A file its entry's program doesn't include is checked on its own.
-    fn check_into(&self, path: &str, done: &mut HashMap<String, Checked>) -> String {
+    fn check_into(
+        &self,
+        path: &str,
+        done: &mut HashMap<String, Checked>,
+        check: fn(&str, &dyn Files, bool) -> Checked,
+    ) -> String {
         let entry = self.entry(path);
         let checked = done
             .entry(entry.clone())
-            .or_insert_with(|| check_program(&entry, self, true));
+            .or_insert_with(|| check(&entry, self, true));
         if checked.sources.files().iter().any(|f| f.path == path) {
             return entry;
         }
         done.entry(path.to_string())
-            .or_insert_with(|| check_program(path, self, true));
+            .or_insert_with(|| check(path, self, true));
         path.to_string()
     }
 
     fn check(&self, path: &str) -> (String, Checked) {
         let mut done = HashMap::new();
-        let key = self.check_into(path, &mut done);
+        let key = self.check_into(path, &mut done, check_types);
         let checked = done.remove(&key).expect("check_into adds its key");
         (key, checked)
     }
@@ -245,7 +250,7 @@ impl Server {
     fn publish(&mut self) -> Vec<Notification> {
         let mut done = HashMap::new();
         for path in self.docs.keys() {
-            self.check_into(path, &mut done);
+            self.check_into(path, &mut done, check_in_editor);
         }
         let mut by_file: HashMap<String, Vec<lsp_types::Diagnostic>> = self
             .published
@@ -379,6 +384,22 @@ fn to_lsp(d: &Diagnostic, sources: &Sources) -> lsp_types::Diagnostic {
         code: Some(NumberOrString::String(d.code.to_string())),
         source: Some("check".to_string()),
         message: format!("{}{detail}", d.code.message()),
+        related_information: (!d.calls.is_empty()).then(|| {
+            (d.calls.iter())
+                .map(|call| DiagnosticRelatedInformation {
+                    location: Location::new(
+                        uri_of(&sources.file(call.start).path),
+                        range_of(*call, sources),
+                    ),
+                    message: sources
+                        .text(*call)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+                .collect()
+        }),
         ..Default::default()
     }
 }

@@ -386,6 +386,7 @@ fn a_panic_or_runaway_loop_in_a_loaded_x_file_is_an_error() {
     for (value, code) in [
         ("[1][5].orPanic()", "or_panic"),
         ("{ loop { } }", "out_of_steps"),
+        ("random(1..=6)", "const_not_constant"),
     ] {
         let file = format!("Text(text = \"x\", size = {value})");
         match read::<El>("page.conx", &file, "ui.Text") {

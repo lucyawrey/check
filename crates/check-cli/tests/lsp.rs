@@ -200,6 +200,45 @@ fn closing_a_document_rechecks_its_program_from_disk() {
 }
 
 #[test]
+fn a_failing_const_and_data_file_link_to_where_they_failed() {
+    let code = "func share(n: Int) -> Int { 10 div n }\nconst each = share(0)";
+    let main = "import \"items/\"\nprint(1)";
+    let dir = folder(
+        "const",
+        &[
+            ("main.check", main),
+            ("items/share.check", code),
+            ("items/lots.conx", "[share(1), share(0)]"),
+        ],
+    );
+    let share = dir.join("items/share.check");
+    let mut lsp = Lsp::start();
+    let published = lsp.open(&dir.join("main.check"), main);
+    for (file, line, column) in [("items/share.check", 1, 13), ("items/lots.conx", 0, 11)] {
+        let path = dir.join(file);
+        assert_eq!(codes_for(&published, &path), ["division_by_zero"]);
+        let (_, list) = (published.iter().rfind(|(p, _)| Path::new(p) == path)).unwrap();
+        let start = json!({ "line": line, "character": column });
+        assert_eq!(list[0]["range"]["start"], start);
+        let call = &list[0]["relatedInformation"][0];
+        assert_eq!(call["message"], "10 div n");
+        assert_eq!(call["location"]["uri"], uri(&share));
+    }
+}
+
+#[test]
+fn a_heavy_const_runs_out_of_steps_in_the_editor_before_it_does_in_check() {
+    let heavy = "const n = (0..1100000).toList().length()\nprint(n)";
+    let main = folder("heavy const", &[("main.check", heavy)]).join("main.check");
+    let mut lsp = Lsp::start();
+    assert_eq!(codes_for(&lsp.open(&main, heavy), &main), ["out_of_steps"]);
+    let check = Command::new(env!("CARGO_BIN_EXE_check"))
+        .arg(&main)
+        .status();
+    assert!(check.unwrap().success());
+}
+
+#[test]
 fn offers_a_quick_fix_that_deletes_a_trailing_separator() {
     let dir = folder("quick fix", &[("main.check", "")]);
     let main = dir.join("main.check");

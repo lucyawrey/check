@@ -45,13 +45,13 @@ cargo run -q -p check-cli -- test silver_tests/
 
 ## Install
 
-Install `check` to `~/.cargo/bin`:
+Install just `check` to `~/.cargo/bin`:
 
 ```
 cargo install --path crates/check-cli
 ```
 
-To install `check` and the VS Code extension, which shows errors as you type and offers their fixes (needs Node and the `code` command):
+Install `check` and check's VS Code extension.
 
 ```
 scripts/install-editor.sh

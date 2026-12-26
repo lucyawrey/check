@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 
 use copy::Text;
-use diag::{Code, Diagnostic, Severity, Sources, Span};
+use diag::{Code, Diagnostic, Severity, Sources, Span, calls_text};
+use interp::ConstFailure;
 use modules::{Loaded, MemFiles};
 
 pub use modules::Files;
@@ -180,7 +181,57 @@ pub struct Checked {
 }
 
 pub fn check_program(entry: &str, files: &dyn Files, allow_private: bool) -> Checked {
+    check_within(interp::DATA_BUDGET, entry, files, allow_private)
+}
+
+pub fn check_in_editor(entry: &str, files: &dyn Files, allow_private: bool) -> Checked {
+    check_within(interp::EDITOR_BUDGET, entry, files, allow_private)
+}
+
+fn check_within(budget: u64, entry: &str, files: &dyn Files, allow_private: bool) -> Checked {
+    let mut checked = check_types(entry, files, allow_private);
+    if checked
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+    {
+        return checked;
+    }
+    let failures =
+        interp::const_failures(&checked.program, &checked.library, &checked.info, budget);
+    let failures = failures
+        .into_iter()
+        .map(|f| const_diagnostic(f, &checked.sources));
+    checked.diagnostics.extend(failures);
+    checked
+}
+
+pub fn check_types(entry: &str, files: &dyn Files, allow_private: bool) -> Checked {
     check_loaded(modules::load(entry, files, allow_private))
+}
+
+fn const_diagnostic(failure: ConstFailure, sources: &Sources) -> Diagnostic {
+    let ConstFailure { value, panic } = failure;
+    let mut spans = vec![panic.span];
+    spans.extend(panic.stack);
+    let in_value = |s: &Span| value.start <= s.start && s.end <= value.end;
+    let at = spans.iter().position(in_value);
+    let span = at.map_or(value, |i| spans[i]);
+    spans.truncate(at.unwrap_or(spans.len()));
+    spans.retain(|s| *s != Span::default() && !modules::is_std_file(sources.locate(s.start).0));
+    let mut d = Diagnostic::error(panic.code, span);
+    d.detail = match panic.reason.as_deref().and_then(expect_values) {
+        Some((expected, actual)) if panic.code == Code::expect_failed => Some(format!(
+            "{} {}, {} {}",
+            Text::label_expected.get(),
+            unlist(expected),
+            Text::label_actual.get(),
+            unlist(actual)
+        )),
+        _ => panic.reason,
+    };
+    d.calls = spans;
+    d
 }
 
 pub(crate) fn check_loaded(loaded: Loaded) -> Checked {
@@ -416,24 +467,10 @@ pub fn panic_text(p: &interp::Panic, sources: &Sources) -> String {
         .chain(&p.stack)
         .filter(|s| !modules::is_std_file(sources.locate(s.start).0));
     let at = spans.next().unwrap_or(&p.span);
-    let stack: Vec<_> = spans.collect();
+    let stack: Vec<_> = spans.copied().collect();
     let (path, line, col, _) = sources.locate(at.start);
     let mut text = panic_line(p.code, p.reason.as_deref());
     text.push_str(&format!(" --> {path}:{line}:{col}\n"));
-    let shown = 10;
-    for (i, call) in stack.iter().enumerate() {
-        if stack.len() > shown * 2 && i >= shown && i < stack.len() - shown {
-            if i == shown {
-                let left_out = stack.len() - shown * 2;
-                let line = Text::calls_left_out
-                    .get()
-                    .replace("{count}", &left_out.to_string());
-                text.push_str(&format!("    {line}\n"));
-            }
-            continue;
-        }
-        let (path, line, col, _) = sources.locate(call.start);
-        text.push_str(&format!("    at {path}:{line}:{col}\n"));
-    }
+    text.push_str(&calls_text(&stack, sources));
     text
 }

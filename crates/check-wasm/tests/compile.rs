@@ -673,7 +673,6 @@ fn consts_behave_the_same() {
         "class Game {\n  const max = 10\n  const half = max div 2\n  const names = [\"a\", \"b\"]\n}\n\
          enum E {\n  A\n  const first = Game.max + 1\n}\nprint(\"{Game.half} {E.first} {Game.names}\")",
     );
-    same("enum E {\n  A\n  const big = 9223372036854775807 + 1\n}\nprint(\"start\")");
 }
 
 #[test]
