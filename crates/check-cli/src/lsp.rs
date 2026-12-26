@@ -240,7 +240,6 @@ impl Server {
         path.to_string()
     }
 
-    /// Leaves consts out, since a failing one has no fix or hint.
     fn check(&self, path: &str) -> (String, Checked) {
         let mut done = HashMap::new();
         let key = self.check_into(path, &mut done, check_types);

@@ -84,7 +84,8 @@
 - `non_exhaustive_match` a `match` that misses a case, named in the message
 - `or_pattern_bindings` alternatives of an or-pattern that bind different names
 - `let_else_can_finish` a `let ... else` whose `else` can finish
-- `const_not_constant` a `const` whose value isn't a constant expression
+- `const_not_constant` a `const` or `.conx` value that does I/O (`print`, `input`, `random` and the like), directly or through what it calls; the detail names the function
+- `const_uses_top_level` a `const` that uses a top-level `let` or `var`, directly or through what it calls, since consts are worked out before top-level code runs
 - `const_cycle` consts defined in terms of each other
 - `external_outside_library` an `external` function outside a library package
 - `test_uses_top_level` a test that uses a top-level `let` or `var`, directly or through what it calls, since top-level code doesn't run under `check test`
@@ -151,9 +152,9 @@
 - `for_ref_element_gone` a `for ref` element whose index is gone when it's written back
 - `missing_key` a map key that isn't there, on a write path (`m[k] += 1`, `m[k].push(x)`, `m[k]` passed to a `ref` parameter) or in a narrowed read
 - `internal_error` a case the checker should have ruled out reached the interpreter (a bug in Check, not the program); the reason names the case
-- `out_of_steps` a const or `.conx` value that ran past the step budget (10 million loop passes, calls and built-in steps) while being built
-- `data_try_failed` a `try` that failed in a `.conx` value while a host loads it (`check run` stops with the error instead, as for a top-level `try`)
-- `const_cycle` a `.conx` value that reaches itself through a function call while it's being built
+- `out_of_steps` a const or `.conx` value that ran past the step budget (10 million loop passes, calls and built-in steps, with a step for every 32 bytes of string built) while being worked out
+- `data_try_failed` a `try` that failed in a const or `.conx` value
+- `const_cycle` a const or `.conx` value that reaches itself through a function call while it's being worked out
 
 ## Warnings
 - `else_on_new_line` `else` on the line after `}`

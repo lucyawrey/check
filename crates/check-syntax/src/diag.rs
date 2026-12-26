@@ -243,7 +243,6 @@ pub struct Diagnostic {
     pub span: Span,
     pub severity: Severity,
     pub detail: Option<String>,
-    /// For a const that failed: where it failed, then the calls out to `span`.
     pub calls: Vec<Span>,
     /// The tidy fix, applied all together; empty when there's no one obvious fix.
     pub fix: Vec<Edit>,
@@ -337,7 +336,6 @@ impl Diagnostic {
     }
 }
 
-/// A line for each call, innermost first, leaving out the middle of a long list.
 pub fn calls_text(calls: &[Span], sources: &Sources) -> String {
     let mut text = String::new();
     let shown = 10;

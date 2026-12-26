@@ -292,7 +292,6 @@ impl Flow {
     }
 }
 
-/// What a function body or a const doesn't see of the code that made the checker reach it.
 struct Reader {
     bounds: HashMap<String, Vec<Ty>>,
     renamed: HashMap<String, String>,
@@ -392,7 +391,6 @@ pub const MAP: &str = "Map";
 pub const SET: &str = "Set";
 pub const SHARED: &str = "Shared";
 pub const RUN: &str = "check.cli.run";
-/// Starts a const's entry in `checking`, where functions go by their names.
 const CONST_NODE: &str = "const ";
 /// The bound a map key or set item's type needs; not a real interface.
 const KEY: &str = "check.std.Key";
@@ -1997,7 +1995,6 @@ impl Checker<'_> {
         }
         let global = self.scopes.len() == 1;
         let user_func = self.funcs.get(name).is_some_and(|f| !f.library);
-        // A name can shadow a const from another file, such as an imported unit's data file.
         let file = |s: Span| self.sources.file(s.start).base;
         let user_const = (self.consts.get(name))
             .is_some_and(|c| c.owner.is_none() && file(c.decl.span) == file(span));
@@ -2375,8 +2372,6 @@ impl Checker<'_> {
         }
     }
 
-    /// Whether a const, or a function it calls, uses the top-level variable `name`. Consts are
-    /// typed before any top-level variable exists, so `uses_of_top_level` reports it.
     fn const_reaches_top_level(&mut self, name: &str, span: Span) -> bool {
         let reaches = self.top_level_names.contains(name)
             && self.checking.iter().any(|c| c.starts_with(CONST_NODE));

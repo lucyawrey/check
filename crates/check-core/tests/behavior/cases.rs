@@ -808,7 +808,6 @@ print([a, b, counter.next()])";
     assert_eq!(output(src), "[1, 1, 3]");
 }
 
-/// Each const that failed: its code, the text its error marks, and the text of each call under it.
 fn const_errors(files: &[(&str, &str)]) -> Vec<(String, String, Vec<String>)> {
     let (report, _) = run_files(files, false);
     assert!(matches!(report.outcome, Outcome::CheckFailed));

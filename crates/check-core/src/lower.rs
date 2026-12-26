@@ -2223,7 +2223,8 @@ impl<'a> Lowerer<'a> {
         let Ast::Name(name) = &callee.kind else {
             return self.call_value(callee, args);
         };
-        if self.lookup(name).is_some() {
+        let is_const = matches!(self.info.resolved.get(&callee.id), Some(Resolved::Const(_)));
+        if is_const || self.lookup(name).is_some() {
             return self.call_value(callee, args);
         }
         match self.info.resolved.get(&e.id) {
@@ -2752,7 +2753,10 @@ impl<'a> Lowerer<'a> {
         let decl = self.consts[key];
         let span = decl.span;
         (self.type_args, self.this, self.ret) = (HashMap::new(), None, ty.clone());
+        self.scopes.push(HashMap::new());
+        self.in_main = true;
         let computed = self.expr(decl)?;
+        self.in_main = false;
         let global = |g| expr(Ty::Int, span, ExprKind::Global(g));
         let set = |g, value| expr(Ty::Void, span, ExprKind::SetGlobal(g, Box::new(value)));
         let int = |n| expr(Ty::Int, span, ExprKind::Int(n));

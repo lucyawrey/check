@@ -180,7 +180,6 @@ pub struct Checked {
     pub sources: Sources,
 }
 
-/// Checks the program and works out its consts and data files, reporting those that fail.
 pub fn check_program(entry: &str, files: &dyn Files, allow_private: bool) -> Checked {
     let mut checked = check_types(entry, files, allow_private);
     if checked
@@ -198,13 +197,10 @@ pub fn check_program(entry: &str, files: &dyn Files, allow_private: bool) -> Che
     checked
 }
 
-/// Checks the program without working out its consts and data files.
 pub fn check_types(entry: &str, files: &dyn Files, allow_private: bool) -> Checked {
     check_loaded(modules::load(entry, files, allow_private))
 }
 
-/// The error for a const or data file that failed, at the innermost part of its value that led
-/// to the failure, with the calls from there to where it failed.
 fn const_diagnostic(failure: ConstFailure, sources: &Sources) -> Diagnostic {
     let ConstFailure { value, panic } = failure;
     let mut spans = vec![panic.span];

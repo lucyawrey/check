@@ -77,7 +77,6 @@ pub struct Interpreter<'a> {
     enums: HashMap<String, Rc<EnumDecl>>,
     consts: HashMap<String, ConstDecl>,
     const_values: HashMap<String, Value>,
-    /// The const whose own value failed, while the failure passes through consts that read it.
     failed_const: Option<String>,
     failed_consts: HashSet<String>,
     building: HashSet<String>,
@@ -122,7 +121,6 @@ pub const BUILT_IN_METHODS: &[&str] = &[
 /// The step budget for consts and data values, so loading data can't hang a host.
 const DATA_BUDGET: u64 = 10_000_000;
 const BYTES_PER_STEP: usize = 32;
-/// Starts the name of each function that reaches the host.
 const HOST_FUNCTIONS: &str = "check.cli.";
 
 pub fn run(
@@ -194,14 +192,11 @@ pub fn run_test(
     }
 }
 
-/// Why a const or data value couldn't be worked out.
 pub struct ConstFailure {
     pub value: Span,
     pub panic: Panic,
 }
 
-/// Works out every const and data value, in the order a run builds them, and returns those that
-/// fail on their own: not the ones that only read a failed one, nor any after steps run out.
 pub fn const_failures(program: &[Stmt], library: &[Stmt], info: &Info) -> Vec<ConstFailure> {
     let (mut input, mut output) = (std::io::empty(), std::io::sink());
     let (mut interp, order) = declared(program, library, info, 0, &mut input, &mut output);
@@ -228,7 +223,6 @@ pub fn const_failures(program: &[Stmt], library: &[Stmt], info: &Info) -> Vec<Co
     failures
 }
 
-/// How a const's value failed, with a failed `try` as a panic.
 fn const_panic(flow: Flow) -> Option<Panic> {
     match flow {
         Flow::Panic(p) => Some(p),
@@ -281,8 +275,6 @@ fn start<'a>(
     Ok(interp)
 }
 
-/// An interpreter with the program's declarations added, and the order to build its consts in:
-/// data values in load order, after member consts.
 fn declared<'a>(
     program: &[Stmt],
     library: &[Stmt],
@@ -314,6 +306,7 @@ fn declared<'a>(
         run_error: None,
         stop_depth: 1,
     };
+    // Data values are built in load order, after member consts.
     let mut data = Vec::new();
     for stmt in library.iter().chain(program) {
         match stmt {
@@ -676,7 +669,6 @@ impl Interpreter<'_> {
                     return panic(Code::const_cycle, span);
                 }
                 let value = self.consts[key].value.clone();
-                // A failed `try` in a const stops there, wherever the const is first read.
                 self.frames.push(Frame {
                     scopes: vec![HashMap::new()],
                     captured: None,
@@ -730,7 +722,6 @@ impl Interpreter<'_> {
                 self.depth += 1;
                 let mut result = self.construct(class_name, args, span);
                 self.depth -= 1;
-                // So a failing field default or `init` is traced to the const that made the object.
                 if let Err(Flow::Panic(p)) = &mut result
                     && !self.building.is_empty()
                 {
@@ -1256,7 +1247,6 @@ impl Interpreter<'_> {
         Ok(true)
     }
 
-    /// Spends steps on a string just built, so a loop that doubles one can't use up memory.
     fn spend_on_text(&mut self, value: &Value, span: Span) -> Result<(), Flow> {
         match value {
             Value::Str(text) => self.spend((text.len() / BYTES_PER_STEP) as u64, span),
