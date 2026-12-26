@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::ast::{Expr, FuncDecl, Param};
 use crate::checker::{DYN, MAP, MAYBE, SET};
+use crate::interp::{BYTES_READ_PER_STEP, COMPARISONS_PER_STEP};
 
 pub enum Callable {
     Named(Rc<FuncDecl>, String),
@@ -126,9 +127,13 @@ impl Record {
     }
 }
 
+const BYTES_PER_COMPARISON: usize = BYTES_READ_PER_STEP / COMPARISONS_PER_STEP;
+
 thread_local! {
     /// The `shared class` objects `==` is comparing, by address.
     static COMPARING: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// How many more values `==` may compare before it gives up and says they differ.
+    static COMPARISONS_LEFT: Cell<u64> = const { Cell::new(u64::MAX) };
 }
 
 #[derive(Clone)]
@@ -181,13 +186,33 @@ impl Hash for Value {
     }
 }
 
+/// Takes `count` from the comparisons left, if there are that many.
+fn can_compare(count: usize) -> bool {
+    let left = COMPARISONS_LEFT.get();
+    COMPARISONS_LEFT.set(left.saturating_sub(count as u64));
+    left >= count as u64
+}
+
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        crate::interp::grow(|| self.eq_inner(other))
+        let bytes = match (self, other) {
+            (Value::Str(a), Value::Str(b)) if a.len() == b.len() => a.len(),
+            _ => 0,
+        };
+        can_compare(1 + bytes / BYTES_PER_COMPARISON)
+            && crate::interp::grow(|| self.eq_inner(other))
     }
 }
 
 impl Value {
+    /// Whether the two are equal, and how many values that compared. `None` after `most`.
+    pub fn eq_within(&self, other: &Self, most: u64) -> Option<(bool, u64)> {
+        let outer = COMPARISONS_LEFT.replace(most);
+        let same = self == other;
+        let left = COMPARISONS_LEFT.replace(outer);
+        (left > 0).then_some((same, most - left))
+    }
+
     fn eq_inner(&self, other: &Self) -> bool {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) => a == b,
@@ -219,6 +244,9 @@ impl Value {
                 }
                 // Objects that reach themselves are equal if nothing else differs.
                 let pair = (Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize);
+                if !can_compare(COMPARING.with(|c| c.borrow().len())) {
+                    return false;
+                }
                 if COMPARING.with(|c| c.borrow().contains(&pair)) {
                     return true;
                 }

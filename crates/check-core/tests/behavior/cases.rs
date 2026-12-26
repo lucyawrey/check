@@ -753,6 +753,7 @@ func bump() -> Int {\n  n += 1\n  n\n}\nprint(twice())\n";
         ] {
             let errors = diagnostics(&src, Severity::Error);
             assert_eq!(errors, ["const_uses_top_level"], "{src}");
+            assert!(!warnings(&src).contains(&"unused_var".to_string()), "{src}");
         }
     }
     let methods = "let rate = 3\nclass V(n: Int)
@@ -949,6 +950,29 @@ fn one_failing_const_gives_one_error() {
     assert_eq!(marked(reads), ["1 div 0", "2 div 0"]);
     let endless = "const a = { loop { } }\nconst b = 1 div 0";
     assert_eq!(marked(endless), ["loop { }"]);
+}
+
+#[test]
+fn comparing_big_values_in_a_const_runs_out_of_steps() {
+    let tree = "class Tree(kids: List<Tree>)
+func tree(n: Int) -> Tree {
+  if n == 0 { return Tree([]) }
+  let t = tree(n - 1)
+  Tree([t, t])
+}\n";
+    for make in [
+        "Set((0..9000).toList())",
+        "[(0..9000).toList()]",
+        "tree(40)",
+    ] {
+        let src = format!(
+            "{tree}const s = {{\n  let a = {make}\n  let b = {make}\n  var n = 0\n  for _ in 0..9000 {{ if a == b {{ n += 1 }} }}\n  n\n}}"
+        );
+        let files = MemFiles([("test.check".to_string(), src)].into());
+        let checked = check_core::check_in_editor("test.check", &files, false);
+        let codes: Vec<Code> = checked.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, [Code::out_of_steps], "{make}");
+    }
 }
 
 #[test]

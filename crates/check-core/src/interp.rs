@@ -123,6 +123,7 @@ pub(crate) const DATA_BUDGET: u64 = 10_000_000;
 pub(crate) const EDITOR_BUDGET: u64 = 1_000_000;
 pub(crate) const BYTES_PER_STEP: usize = 32;
 pub(crate) const BYTES_READ_PER_STEP: usize = 1024;
+pub(crate) const COMPARISONS_PER_STEP: usize = 4;
 const ITEMS_PER_STEP: usize = 16;
 const HOST_FUNCTIONS: &str = "check.cli.";
 
@@ -2020,14 +2021,13 @@ impl Interpreter<'_> {
                 {
                     return self.compare_by_method(op, l, r, span);
                 }
-                match (&l, &r) {
-                    (Value::List(a), Value::List(b)) if a.len() == b.len() => {
-                        self.spend_on_items(a.len(), span)?;
-                    }
-                    (Value::Str(a), Value::Str(b)) if a.len() == b.len() => {
-                        self.spend((a.len() / BYTES_READ_PER_STEP) as u64, span)?;
-                    }
-                    _ => {}
+                if let (BinOp::Eq | BinOp::Ne, Some(left)) = (op, self.budget) {
+                    let most = (left + 1) * COMPARISONS_PER_STEP as u64;
+                    let Some((same, compared)) = l.eq_within(&r, most) else {
+                        return panic(Code::out_of_steps, span);
+                    };
+                    self.spend(compared / COMPARISONS_PER_STEP as u64, span)?;
+                    return Ok(Value::Bool(same == (op == BinOp::Eq)));
                 }
                 let value = arith(op, l, r, span)?;
                 self.spend_on_text(&value, span)?;

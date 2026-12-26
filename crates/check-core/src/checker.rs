@@ -344,6 +344,8 @@ pub struct Checker<'s> {
     /// Field reads of a `shared` field.
     boxed_fields: HashSet<NodeId>,
     top_level_names: HashSet<String>,
+    /// Top-level variables written on the way to a const, which is checked before they're declared.
+    written_by_consts: HashSet<String>,
     lambda_types: Vec<(NodeId, Ty)>,
     type_names: HashSet<String>,
     types: HashMap<String, TypeDef>,
@@ -443,6 +445,7 @@ pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Ve
         ref_callees: HashSet::new(),
         boxed_fields: HashSet::new(),
         top_level_names: HashSet::new(),
+        written_by_consts: HashSet::new(),
         lambda_types: Vec::new(),
         type_names: HashSet::new(),
         types: HashMap::new(),
@@ -1956,9 +1959,10 @@ impl Checker<'_> {
             return;
         };
         let mut unused: Vec<Span> = scope
-            .values()
-            .filter(|v| v.mutable && !v.reassigned && v.kind == VarKind::Local)
-            .map(|v| v.span)
+            .iter()
+            .filter(|(_, v)| v.mutable && !v.reassigned && v.kind == VarKind::Local)
+            .filter(|(name, _)| !self.scopes.is_empty() || !self.written_by_consts.contains(*name))
+            .map(|(_, v)| v.span)
             .collect();
         unused.sort_by_key(|s| s.start);
         for span in unused {
@@ -2267,6 +2271,7 @@ impl Checker<'_> {
         // A write into a `Shared` or `shared class` it captured goes through the captured copy.
         self.capture(name);
         if self.lookup(name).is_none() && self.const_reaches_top_level(name, span) {
+            self.written_by_consts.insert(name.to_string());
             return (Ty::Error, None);
         }
         let Some(var) = self.lookup_mut(name) else {
