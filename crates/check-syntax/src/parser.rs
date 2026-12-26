@@ -282,6 +282,22 @@ impl<'a> Parser<'a> {
                     d.is_test = true;
                     file.stmts.push(Stmt::Func(d))
                 })
+            } else if self.is_kw("const")
+                || self.is_soft("private") && matches!(self.peek_at(1), Tok::Kw("const"))
+            {
+                let is_private = self.private();
+                self.advance();
+                self.const_decl(is_private).map(|c| {
+                    file.stmts.push(Stmt::Data(DataDecl {
+                        name: c.name,
+                        span: c.span,
+                        ty: c.ty,
+                        value: c.value,
+                        is_pure: false,
+                        is_json: false,
+                        is_private,
+                    }))
+                })
             } else {
                 self.statement().map(|s| file.stmts.push(s))
             };
@@ -808,25 +824,29 @@ impl<'a> Parser<'a> {
             decl.is_private = is_private;
             members.methods.push(decl);
         } else if self.eat_kw("const") {
-            let (name, span) = self.ident()?;
-            let ty = if self.eat_sym(":") {
-                Some(self.type_expr()?)
-            } else {
-                None
-            };
-            self.expect_sym("=")?;
-            let value = self.expr()?;
-            members.consts.push(ConstDecl {
-                name,
-                span,
-                ty,
-                value,
-                is_private,
-            });
+            members.consts.push(self.const_decl(is_private)?);
         } else {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    fn const_decl(&mut self, is_private: bool) -> PResult<ConstDecl> {
+        let (name, span) = self.ident()?;
+        let ty = if self.eat_sym(":") {
+            Some(self.type_expr()?)
+        } else {
+            None
+        };
+        self.expect_sym("=")?;
+        let value = self.expr()?;
+        Ok(ConstDecl {
+            name,
+            span,
+            ty,
+            value,
+            is_private,
+        })
     }
 
     fn class_decl(&mut self) -> PResult<ClassDecl> {

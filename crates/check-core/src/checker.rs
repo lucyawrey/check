@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::ast::*;
 use crate::copy::Text;
 use crate::diag::{Code, Diagnostic, Edit, Severity, Sources, Span};
+use crate::resolve::top_level_names;
 use crate::types::{FieldShape, Shape, Show, Subst, Ty};
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -291,12 +292,29 @@ impl Flow {
     }
 }
 
+struct Reader {
+    bounds: HashMap<String, Vec<Ty>>,
+    renamed: HashMap<String, String>,
+    current_type: Option<String>,
+    current_method: Option<String>,
+    scopes: Vec<HashMap<String, Var>>,
+    body: Option<Span>,
+    fns: Vec<FnCtx>,
+    loops: Vec<LoopCtx>,
+    flow: Flow,
+    in_try: bool,
+    in_default: bool,
+    lambdas: Vec<(usize, BTreeSet<String>)>,
+    narrowed: Vec<Narrowing>,
+}
+
 pub struct Checker<'s> {
     sources: &'s Sources,
     subst: Subst,
     pub diags: Vec<Diagnostic>,
     pub info: Info,
     scopes: Vec<HashMap<String, Var>>,
+    body: Option<Span>,
     funcs: HashMap<String, FuncEntry>,
     fns: Vec<FnCtx>,
     loops: Vec<LoopCtx>,
@@ -359,11 +377,11 @@ pub struct Checker<'s> {
     through_shared: bool,
     /// Set while checking a write path: its variable, when that is a `var`.
     place_root: Option<String>,
-    /// The functions whose bodies are being checked, innermost last.
+    /// The functions and consts being checked, innermost last.
     checking: Vec<String>,
-    /// Where each function uses a top-level variable, in its body or a lambda in it.
+    /// Where each function or const uses a top-level variable, or a lambda in it does.
     top_level_uses: HashMap<String, Vec<Span>>,
-    /// The functions and methods each function calls or names as a value, and where.
+    /// The functions and methods each function or const calls or names as a value, and where.
     uses: HashMap<String, Vec<(String, Span)>>,
 }
 
@@ -375,6 +393,7 @@ pub const MAP: &str = "Map";
 pub const SET: &str = "Set";
 pub const SHARED: &str = "Shared";
 pub const RUN: &str = "check.cli.run";
+const CONST_NODE: &str = "const ";
 /// The bound a map key or set item's type needs; not a real interface.
 const KEY: &str = "check.std.Key";
 const ANY_GLOBAL: &str = "*";
@@ -390,6 +409,10 @@ const COMPARABLE: &str = "check.std.Comparable";
 pub(crate) const ITERATOR: &str = "check.std.Iterator";
 const ITERABLE: &str = "check.std.Iterable";
 
+fn const_node(key: &str) -> String {
+    format!("{CONST_NODE}{key}")
+}
+
 pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Vec<Diagnostic>) {
     let mut checker = Checker {
         sources,
@@ -397,6 +420,7 @@ pub fn check(program: &[Stmt], library: &[Stmt], sources: &Sources) -> (Info, Ve
         diags: Vec::new(),
         info: Info::default(),
         scopes: vec![HashMap::new()],
+        body: None,
         funcs: HashMap::new(),
         fns: Vec::new(),
         loops: Vec::new(),
@@ -529,6 +553,7 @@ impl Checker<'_> {
                 _ => {}
             }
         }
+        self.top_level_names = top_level_names(program);
         for stmt in program {
             match stmt {
                 Stmt::Func(decl) => {
@@ -540,9 +565,6 @@ impl Checker<'_> {
                         self.error(Code::test_with_parameters, decl.span);
                     }
                     self.declare_func(decl, None, None);
-                }
-                Stmt::Let { name, .. } => {
-                    self.top_level_names.insert(name.clone());
                 }
                 Stmt::Implement(i) => self.declare_implement(i),
                 Stmt::Data(d) => self.declare_data(d),
@@ -570,6 +592,13 @@ impl Checker<'_> {
             .filter(|(_, f)| f.sig.params.iter().any(|p| p.is_ref))
             .map(|(key, _)| key.rsplit('.').next().unwrap_or(key).to_string())
             .collect();
+        let mut consts: Vec<(Span, String)> = (self.consts.iter())
+            .map(|(key, c)| (c.decl.span, key.clone()))
+            .collect();
+        consts.sort_by_key(|(span, _)| span.start);
+        for (_, key) in &consts {
+            self.const_type(key);
+        }
         for (i, stmt) in program.iter().enumerate() {
             self.ref_binding(stmt, &program[i + 1..]);
             self.stmt(stmt);
@@ -580,14 +609,10 @@ impl Checker<'_> {
         for name in names {
             self.ensure_checked(&name, Span::default());
         }
-        self.tests_using_top_level();
+        self.uses_of_top_level(&consts);
         self.report_changes(interface_methods);
         self.info.shapes = self.shapes();
         self.changed_copies(program);
-        let consts: Vec<String> = self.consts.keys().cloned().collect();
-        for key in consts {
-            self.const_type(&key);
-        }
         self.finish_scope();
         self.record_signatures();
     }
@@ -1064,16 +1089,15 @@ impl Checker<'_> {
         let (decl, owner, pure) = (entry.decl.clone(), entry.owner.clone(), entry.pure);
         let saved_json = std::mem::replace(&mut self.json, entry.json);
         let saved_pure = std::mem::replace(&mut self.pure_data, pure);
-        if let Some(owner) = &owner
-            && let Some(bad) = self.non_constant(&decl.value, owner)
-        {
-            self.error(Code::const_not_constant, bad.span);
-        }
-        let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
-        let saved_type = std::mem::replace(&mut self.current_type, owner);
-        let saved_default = std::mem::replace(&mut self.in_default, false);
+        let reader = self.leave_reader();
+        self.current_type = owner;
+        self.scopes.push(HashMap::new());
+        self.checking.push(const_node(key));
         let declared = decl.ty.as_ref().map(|t| self.type_from(t));
         let actual = self.expr(&decl.value, declared.as_ref());
+        if self.subst.shallow(&actual) == Ty::Void {
+            self.error(Code::no_value_to_bind, decl.value.span);
+        }
         let ty = match declared {
             Some(d) => {
                 self.expect(&decl.value, &actual, &d);
@@ -1081,9 +1105,8 @@ impl Checker<'_> {
             }
             None => actual,
         };
-        self.scopes = saved_scopes;
-        self.current_type = saved_type;
-        self.in_default = saved_default;
+        self.checking.pop();
+        self.return_to(reader);
         self.json = saved_json;
         self.pure_data = saved_pure;
         // Runs after typing, which records what each call and name resolved to.
@@ -1097,6 +1120,9 @@ impl Checker<'_> {
     }
 
     fn declare_data(&mut self, d: &DataDecl) {
+        if RESERVED_NAMES.contains(&d.name.as_str()) {
+            self.error(Code::redefined_builtin, d.span);
+        }
         if self.funcs.contains_key(&d.name)
             || self.type_names.contains(&d.name)
             || self.consts.contains_key(&d.name)
@@ -1160,35 +1186,6 @@ impl Checker<'_> {
         }
     }
 
-    fn non_constant<'e>(&self, e: &'e Expr, owner: &str) -> Option<&'e Expr> {
-        match &e.kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) => None,
-            ExprKind::Str(segs) => segs.iter().find_map(|s| match s {
-                StrSeg::Expr(x) => self.non_constant(x, owner),
-                StrSeg::Text(_) => None,
-            }),
-            ExprKind::List(items) | ExprKind::FieldTag(items) => {
-                items.iter().find_map(|x| self.non_constant(x, owner))
-            }
-            ExprKind::Map(entries) => entries.iter().find_map(|(k, v)| {
-                self.non_constant(k, owner)
-                    .or_else(|| self.non_constant(v, owner))
-            }),
-            ExprKind::Unary(op, x) if *op != UnOp::Try => self.non_constant(x, owner),
-            ExprKind::Binary(_, a, b) => self
-                .non_constant(a, owner)
-                .or_else(|| self.non_constant(b, owner)),
-            ExprKind::Name(n) if self.consts.contains_key(&format!("{owner}.{n}")) => None,
-            ExprKind::Field(base, n)
-                if matches!(&base.kind, ExprKind::Name(t)
-                    if self.consts.contains_key(&format!("{t}.{n}"))) =>
-            {
-                None
-            }
-            _ => Some(e),
-        }
-    }
-
     fn type_from(&mut self, t: &TypeExpr) -> Ty {
         if let TypeExpr::Name(n, _) = t
             && let Some(p) = self.renamed.get(n)
@@ -1245,6 +1242,41 @@ impl Checker<'_> {
         }
     }
 
+    fn leave_reader(&mut self) -> Reader {
+        Reader {
+            bounds: std::mem::take(&mut self.bounds),
+            renamed: std::mem::take(&mut self.renamed),
+            current_type: self.current_type.take(),
+            current_method: self.current_method.take(),
+            scopes: self.scopes.split_off(1),
+            body: self.body.take(),
+            fns: std::mem::take(&mut self.fns),
+            loops: std::mem::take(&mut self.loops),
+            flow: std::mem::take(&mut self.flow),
+            in_try: std::mem::take(&mut self.in_try),
+            in_default: std::mem::take(&mut self.in_default),
+            lambdas: std::mem::take(&mut self.lambdas),
+            narrowed: std::mem::take(&mut self.narrowed),
+        }
+    }
+
+    fn return_to(&mut self, reader: Reader) {
+        self.bounds = reader.bounds;
+        self.renamed = reader.renamed;
+        self.current_type = reader.current_type;
+        self.current_method = reader.current_method;
+        self.scopes.truncate(1);
+        self.scopes.extend(reader.scopes);
+        self.body = reader.body;
+        self.fns = reader.fns;
+        self.loops = reader.loops;
+        self.flow = reader.flow;
+        self.in_try = reader.in_try;
+        self.in_default = reader.in_default;
+        self.lambdas = reader.lambdas;
+        self.narrowed = reader.narrowed;
+    }
+
     fn ensure_checked(&mut self, name: &str, call_span: Span) -> Option<Sig> {
         let entry = self.funcs.get_mut(name)?;
         match entry.state {
@@ -1266,19 +1298,12 @@ impl Checker<'_> {
         let decl = entry.decl.clone();
         let sig = entry.sig.clone();
         let this = entry.this.clone();
-        let saved_bounds = std::mem::replace(&mut self.bounds, entry.bounds.clone());
-        let saved_renamed = std::mem::replace(&mut self.renamed, entry.renamed.clone());
-        let saved_type = std::mem::replace(&mut self.current_type, entry.owner.clone());
-        let saved_method = std::mem::replace(
-            &mut self.current_method,
-            this.is_some().then(|| name.to_string()),
-        );
-        let saved_scopes = self.scopes.split_off(1);
-        let saved_loops = std::mem::take(&mut self.loops);
-        let saved_flow = std::mem::take(&mut self.flow);
-        let saved_try = std::mem::take(&mut self.in_try);
-        let saved_lambdas = std::mem::take(&mut self.lambdas);
-        let saved_narrowed = std::mem::take(&mut self.narrowed);
+        let (bounds, renamed) = (entry.bounds.clone(), entry.renamed.clone());
+        let owner = entry.owner.clone();
+        let reader = self.leave_reader();
+        (self.bounds, self.renamed, self.current_type) = (bounds, renamed, owner);
+        self.current_method = this.is_some().then(|| name.to_string());
+        self.body = Some(decl.span);
         let mut scope = HashMap::new();
         for (p, ps) in decl.params.iter().zip(&sig.params) {
             let ty = if ps.is_rest {
@@ -1321,17 +1346,8 @@ impl Checker<'_> {
         let ret = self.function_body(body, sig.ret.clone());
         self.checking.pop();
         self.finish_scope();
-        let bounds = std::mem::replace(&mut self.bounds, saved_bounds);
-        self.renamed = saved_renamed;
-        self.current_type = saved_type;
-        self.current_method = saved_method;
-        self.scopes.truncate(1);
-        self.scopes.extend(saved_scopes);
-        self.loops = saved_loops;
-        self.flow = saved_flow;
-        self.in_try = saved_try;
-        self.lambdas = saved_lambdas;
-        self.narrowed = saved_narrowed;
+        let bounds = std::mem::take(&mut self.bounds);
+        self.return_to(reader);
         let writes = std::mem::take(&mut self.body_writes);
         let entry = self.funcs.get_mut(name)?;
         entry.sig.ret = Some(ret);
@@ -1956,7 +1972,7 @@ impl Checker<'_> {
     }
 
     fn lookup(&self, name: &str) -> Option<&Var> {
-        self.scopes.iter().rev().find_map(|s| s.get(name))
+        self.scope_of(name).map(|i| &self.scopes[i][name])
     }
 
     /// Records a read of `name` in every lambda it comes from outside of.
@@ -1972,11 +1988,25 @@ impl Checker<'_> {
     }
 
     fn scope_of(&self, name: &str) -> Option<usize> {
-        self.scopes.iter().rposition(|s| s.contains_key(name))
+        let i = self.scopes.iter().rposition(|s| s.contains_key(name))?;
+        (i > 0 || !self.sees_const_instead(name)).then_some(i)
+    }
+
+    fn sees_const_instead(&self, name: &str) -> bool {
+        self.is_unit_const(name)
+            && self.body.is_some_and(|body| {
+                let var = self.scopes[0][name].span;
+                self.sources.file(body.start).base != self.sources.file(var.start).base
+            })
+    }
+
+    fn is_unit_const(&self, name: &str) -> bool {
+        self.consts.get(name).is_some_and(|c| c.owner.is_none())
     }
 
     fn lookup_mut(&mut self, name: &str) -> Option<&mut Var> {
-        self.scopes.iter_mut().rev().find_map(|s| s.get_mut(name))
+        let i = self.scope_of(name)?;
+        self.scopes[i].get_mut(name)
     }
 
     fn declare(&mut self, name: &str, span: Span, var: Var) {
@@ -1985,9 +2015,13 @@ impl Checker<'_> {
         }
         let global = self.scopes.len() == 1;
         let user_func = self.funcs.get(name).is_some_and(|f| !f.library);
-        if self.scopes.last().is_some_and(|s| s.contains_key(name)) || (global && user_func) {
+        let file = |s: Span| self.sources.file(s.start).base;
+        let user_const = (self.consts.get(name))
+            .is_some_and(|c| c.owner.is_none() && file(c.decl.span) == file(span));
+        let declared = user_func || user_const;
+        if self.scopes.last().is_some_and(|s| s.contains_key(name)) || (global && declared) {
             self.error(Code::duplicate_name, span);
-        } else if self.lookup(name).is_some() || user_func {
+        } else if self.lookup(name).is_some() || declared {
             self.warn(Code::shadowed_name, span);
         }
         self.scopes
@@ -2211,16 +2245,19 @@ impl Checker<'_> {
         }]
     }
 
-    fn place_name(&mut self, name: &str, span: Span) -> (Ty, Option<Code>) {
+    fn place_name(&mut self, id: NodeId, name: &str, span: Span) -> (Ty, Option<Code>) {
         if self.lookup(name).is_none()
             && let Some(owner) = &self.current_type
         {
             let key = format!("{owner}.{name}");
             if self.consts.contains_key(&key) {
+                self.info.resolved.insert(id, Resolved::Const(key.clone()));
                 return (self.const_type(&key), Some(Code::assign_to_let));
             }
         }
-        if self.lookup(name).is_none() && self.consts.get(name).is_some_and(|c| c.owner.is_none()) {
+        if self.lookup(name).is_none() && self.is_unit_const(name) {
+            let resolved = Resolved::Const(name.to_string());
+            self.info.resolved.insert(id, resolved);
             return (self.const_type(name), Some(Code::assign_to_let));
         }
         if self.is_unset(name) {
@@ -2229,6 +2266,9 @@ impl Checker<'_> {
         let captured = self.is_captured(name);
         // A write into a `Shared` or `shared class` it captured goes through the captured copy.
         self.capture(name);
+        if self.lookup(name).is_none() && self.const_reaches_top_level(name, span) {
+            return (Ty::Error, None);
+        }
         let Some(var) = self.lookup_mut(name) else {
             let code = if name == "this" {
                 Code::this_outside_method
@@ -2275,12 +2315,9 @@ impl Checker<'_> {
 
     /// Whether `name` comes from outside the lambda being checked.
     fn is_captured(&self, name: &str) -> bool {
-        self.lambdas.last().is_some_and(|&(base, _)| {
-            self.scopes
-                .iter()
-                .rposition(|s| s.contains_key(name))
-                .is_none_or(|i| i < base)
-        })
+        self.lambdas
+            .last()
+            .is_some_and(|&(base, _)| self.scope_of(name).is_none_or(|i| i < base))
     }
 
     /// A place's type and error, whether it goes through a `Shared` or `shared class`, and its
@@ -2355,13 +2392,24 @@ impl Checker<'_> {
         }
     }
 
+    fn const_reaches_top_level(&mut self, name: &str, span: Span) -> bool {
+        let reaches = self.top_level_names.contains(name)
+            && self.checking.iter().any(|c| c.starts_with(CONST_NODE));
+        if reaches && let Some(user) = self.checking.last() {
+            let uses = self.top_level_uses.entry(user.clone()).or_default();
+            uses.push(span);
+        }
+        reaches
+    }
+
     /// Records a call of function `callee`, or its use as a value, at `span`.
     fn note_use(&mut self, callee: &str, span: Span) {
         if self.funcs[callee].decl.is_test {
             self.error(Code::test_called, span);
         }
         let caller = self.checking.last().cloned();
-        if callee == RUN && !caller.as_ref().is_some_and(|f| self.funcs[f].decl.is_test) {
+        let is_test = |f: &String| self.funcs.get(f).is_some_and(|f| f.decl.is_test);
+        if callee == RUN && !caller.as_ref().is_some_and(is_test) {
             self.error(Code::run_outside_test, span);
         }
         if let Some(caller) = caller {
@@ -2370,9 +2418,9 @@ impl Checker<'_> {
         }
     }
 
-    /// Reports where each test uses a top-level variable, directly or through what it calls,
-    /// since top-level code doesn't run under `check test`.
-    fn tests_using_top_level(&mut self) {
+    /// Reports where each test and const uses a top-level variable, directly or through what it
+    /// calls: top-level code doesn't run under `check test`, or before consts are worked out.
+    fn uses_of_top_level(&mut self, consts: &[(Span, String)]) {
         let mut reaching: HashSet<&String> = self.top_level_uses.keys().collect();
         loop {
             let more: Vec<&String> = (self.uses.iter())
@@ -2386,22 +2434,26 @@ impl Checker<'_> {
             }
             reaching.extend(more);
         }
-        let mut spans = Vec::new();
-        for (key, f) in self.funcs.iter().filter(|(_, f)| f.decl.is_test) {
-            let direct = self.top_level_uses.get(key).into_iter().flatten();
-            let calls = self.uses.get(key).into_iter().flatten();
+        let tests = (self.funcs.iter())
+            .filter(|(_, f)| f.decl.is_test)
+            .map(|(key, f)| (key.clone(), f.decl.span, Code::test_uses_top_level));
+        let consts =
+            (consts.iter()).map(|(span, key)| (const_node(key), *span, Code::const_uses_top_level));
+        let mut found = Vec::new();
+        for (key, decl, code) in tests.chain(consts) {
+            let direct = self.top_level_uses.get(&key).into_iter().flatten();
+            let calls = self.uses.get(&key).into_iter().flatten();
             let through = calls.filter(|(c, _)| reaching.contains(c)).map(|(_, s)| s);
-            let found: Vec<Span> = direct.chain(through).copied().collect();
             // A write has no span of its own, so it's reported on the test.
-            spans.extend(found.into_iter().map(|s| match s {
-                Span { start: 0, end: 0 } => f.decl.span,
-                s => s,
+            found.extend(direct.chain(through).map(|s| match s {
+                Span { start: 0, end: 0 } => (decl, code),
+                s => (*s, code),
             }));
         }
-        spans.sort_by_key(|s| s.start);
-        spans.dedup();
-        for span in spans {
-            self.error(Code::test_uses_top_level, span);
+        found.sort_by_key(|(span, _)| span.start);
+        found.dedup();
+        for (span, code) in found {
+            self.error(code, span);
         }
     }
 
@@ -2490,8 +2542,8 @@ impl Checker<'_> {
 
     fn place_path(&mut self, target: &Expr) -> (Ty, Option<Code>) {
         match &target.kind {
-            ExprKind::Name(name) => self.place_name(name, target.span),
-            ExprKind::This => self.place_name("this", target.span),
+            ExprKind::Name(name) => self.place_name(target.id, name, target.span),
+            ExprKind::This => self.place_name(target.id, "this", target.span),
             ExprKind::Field(base, name) if self.type_ref(base).is_none() => {
                 let (bt, base_err) = self.place_path(base);
                 let (bt, base_err) = match self.subst.shallow(&bt) {
@@ -3708,7 +3760,7 @@ impl Checker<'_> {
                 return self.const_type(&key);
             }
         }
-        if self.consts.get(name).is_some_and(|c| c.owner.is_none()) {
+        if self.is_unit_const(name) {
             self.info
                 .resolved
                 .insert(id, Resolved::Const(name.to_string()));
@@ -3719,6 +3771,9 @@ impl Checker<'_> {
         }
         if self.enum_with_variant(name) {
             return self.error(Code::unqualified_variant, span);
+        }
+        if self.const_reaches_top_level(name, span) {
+            return Ty::Error;
         }
         let code = if self.top_level_names.contains(name) && !self.fns.is_empty() {
             Code::used_before_set

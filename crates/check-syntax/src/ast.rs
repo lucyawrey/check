@@ -130,7 +130,7 @@ pub struct Import {
     pub span: Span,
 }
 
-/// A data file's value, a const of its unit named after the file.
+/// A top-level `const`, or a data file's value: a const of its unit named after the file.
 #[derive(Debug, Clone)]
 pub struct DataDecl {
     pub name: String,

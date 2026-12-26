@@ -77,6 +77,8 @@ pub struct Interpreter<'a> {
     enums: HashMap<String, Rc<EnumDecl>>,
     consts: HashMap<String, ConstDecl>,
     const_values: HashMap<String, Value>,
+    failed_const: Option<String>,
+    failed_consts: HashSet<String>,
     building: HashSet<String>,
     globals: HashMap<String, Value>,
     frames: Vec<Frame>,
@@ -117,7 +119,12 @@ pub const BUILT_IN_METHODS: &[&str] = &[
 ];
 
 /// The step budget for consts and data values, so loading data can't hang a host.
-const DATA_BUDGET: u64 = 10_000_000;
+pub(crate) const DATA_BUDGET: u64 = 10_000_000;
+pub(crate) const EDITOR_BUDGET: u64 = 1_000_000;
+pub(crate) const BYTES_PER_STEP: usize = 32;
+pub(crate) const BYTES_READ_PER_STEP: usize = 1024;
+const ITEMS_PER_STEP: usize = 16;
+const HOST_FUNCTIONS: &str = "check.cli.";
 
 pub fn run(
     program: &[Stmt],
@@ -188,6 +195,56 @@ pub fn run_test(
     }
 }
 
+pub struct ConstFailure {
+    pub value: Span,
+    pub panic: Panic,
+}
+
+pub fn const_failures(
+    program: &[Stmt],
+    library: &[Stmt],
+    info: &Info,
+    budget: u64,
+) -> Vec<ConstFailure> {
+    let (mut input, mut output) = (std::io::empty(), std::io::sink());
+    let (mut interp, order) = declared(program, library, info, 0, &mut input, &mut output);
+    interp.budget = Some(budget);
+    let mut failures: Vec<ConstFailure> = Vec::new();
+    let mut known = HashSet::new();
+    for key in order {
+        let Err(flow) = interp.resolved(&Resolved::Const(key), &[], Span::default()) else {
+            continue;
+        };
+        let failed = interp.failed_const.take().expect("the const that failed");
+        let Some(panic) = const_panic(flow) else {
+            continue;
+        };
+        let out_of_steps = panic.code == Code::out_of_steps;
+        let value = interp.consts[&failed].value.span;
+        if !known.contains(&failed) {
+            failures.push(ConstFailure { value, panic });
+        }
+        known.clone_from(&interp.failed_consts);
+        if out_of_steps {
+            break;
+        }
+    }
+    failures
+}
+
+fn const_panic(flow: Flow) -> Option<Panic> {
+    match flow {
+        Flow::Panic(p) => Some(p),
+        Flow::Stop(span, reason) => Some(Panic {
+            code: Code::data_try_failed,
+            span,
+            reason,
+            stack: Vec::new(),
+        }),
+        _ => None,
+    }
+}
+
 /// The value of the data const whose value is node `id`.
 pub fn eval_data(
     program: &[Stmt],
@@ -198,16 +255,7 @@ pub fn eval_data(
     let (mut input, mut output) = (std::io::empty(), std::io::sink());
     let mut interp = match start(program, library, info, 0, &mut input, &mut output) {
         Ok(interp) => interp,
-        Err(Flow::Stop(span, reason)) => {
-            return Err(Panic {
-                code: Code::data_try_failed,
-                span,
-                reason,
-                stack: Vec::new(),
-            });
-        }
-        Err(Flow::Panic(p)) => return Err(p),
-        Err(_) => unreachable!("start returns only stops and panics"),
+        Err(flow) => return Err(const_panic(flow).expect("start returns only stops and panics")),
     };
     let name = program.iter().find_map(|s| match s {
         Stmt::Data(d) if d.value.id == id => Some(&d.name),
@@ -225,6 +273,25 @@ fn start<'a>(
     input: &'a mut dyn BufRead,
     output: &'a mut dyn Write,
 ) -> Result<Interpreter<'a>, Flow> {
+    let (mut interp, order) = declared(program, library, info, seed, input, output);
+    for key in order {
+        if let Err(e @ (Flow::Panic(_) | Flow::Stop(..))) =
+            interp.resolved(&Resolved::Const(key), &[], Span::default())
+        {
+            return Err(e);
+        }
+    }
+    Ok(interp)
+}
+
+fn declared<'a>(
+    program: &[Stmt],
+    library: &[Stmt],
+    info: &'a Info,
+    seed: u64,
+    input: &'a mut dyn BufRead,
+    output: &'a mut dyn Write,
+) -> (Interpreter<'a>, Vec<String>) {
     let mut interp = Interpreter {
         info,
         funcs: HashMap::new(),
@@ -232,6 +299,8 @@ fn start<'a>(
         enums: HashMap::new(),
         consts: HashMap::new(),
         const_values: HashMap::new(),
+        failed_const: None,
+        failed_consts: HashSet::new(),
         building: HashSet::new(),
         globals: HashMap::new(),
         frames: vec![Frame::default()],
@@ -285,14 +354,8 @@ fn start<'a>(
     let mut consts: Vec<String> = interp.consts.keys().cloned().collect();
     consts.retain(|k| !data.contains(k));
     consts.sort();
-    for key in consts.into_iter().chain(data) {
-        if let Err(e @ (Flow::Panic(_) | Flow::Stop(..))) =
-            interp.resolved(&Resolved::Const(key), &[], Span::default())
-        {
-            return Err(e);
-        }
-    }
-    Ok(interp)
+    consts.extend(data);
+    (interp, consts)
 }
 
 /// A case the checker should have ruled out, returned as an error rather than a wrong value.
@@ -364,7 +427,14 @@ fn result_variant(name: &str, value: Value) -> Value {
     }))
 }
 
-fn descend<'s>(v: &mut Value, steps: &'s [Step], f: Writer) -> Descent<'s> {
+fn own<'a, T: Clone>(rc: &'a mut Rc<T>, len: usize, copied: &mut usize) -> &'a mut T {
+    if Rc::strong_count(rc) > 1 {
+        *copied += len;
+    }
+    Rc::make_mut(rc)
+}
+
+fn descend<'s>(v: &mut Value, steps: &'s [Step], f: Writer, copied: &mut usize) -> Descent<'s> {
     if let Value::Cell(rc) = v {
         return Ok(Some((Holder::Value(rc.clone()), steps)));
     }
@@ -378,22 +448,26 @@ fn descend<'s>(v: &mut Value, steps: &'s [Step], f: Writer) -> Descent<'s> {
             Ok(Some((Holder::Value(rc.clone()), rest)))
         }
         (Value::SharedBox(rc), _) => Ok(Some((Holder::Value(rc.clone()), steps))),
-        (Value::Object(rc), _) => descend_record(Rc::make_mut(rc), steps, f),
+        (Value::Object(rc), _) => descend_record(Rc::make_mut(rc), steps, f, copied),
         (Value::List(items), Step::Index(i, span)) => {
-            let items = Rc::make_mut(items);
+            let len = items.len();
+            let items = own(items, len, copied);
             let i = match i {
                 Value::Int(i) => usize::try_from(*i).ok().filter(|i| *i < items.len()),
                 _ => None,
             };
             match i {
-                Some(i) => descend(&mut items[i], rest, f),
+                Some(i) => descend(&mut items[i], rest, f, copied),
                 None => panic(Code::index_out_of_range, *span),
             }
         }
-        (Value::Map(entries), Step::Index(key, span)) => match Rc::make_mut(entries).get_mut(key) {
-            Some(v) => descend(v, rest, f),
-            None => panic(Code::missing_key, *span),
-        },
+        (Value::Map(entries), Step::Index(key, span)) => {
+            let len = entries.len();
+            match own(entries, len, copied).get_mut(key) {
+                Some(v) => descend(v, rest, f, copied),
+                None => panic(Code::missing_key, *span),
+            }
+        }
         _ => Ok(None),
     }
 }
@@ -506,14 +580,19 @@ fn raw_field(v: &Value, name: &str, span: Span) -> Eval {
     }
 }
 
-fn descend_record<'s>(r: &mut Record, steps: &'s [Step], f: Writer) -> Descent<'s> {
+fn descend_record<'s>(
+    r: &mut Record,
+    steps: &'s [Step],
+    f: Writer,
+    copied: &mut usize,
+) -> Descent<'s> {
     let Some((Step::Field(name), rest)) = steps.split_first() else {
         return Ok(None);
     };
     let Some(i) = r.index(name) else {
         return internal(&format!("no field `{name}` to write"), Span::default());
     };
-    descend(&mut r.fields[i], rest, f)
+    descend(&mut r.fields[i], rest, f, copied)
 }
 
 impl Interpreter<'_> {
@@ -538,6 +617,9 @@ impl Interpreter<'_> {
     }
 
     fn path(&mut self, e: &Expr, steps: &mut Vec<Step>) -> Result<Root, Flow> {
+        if let Some(r @ Resolved::Const(_)) = self.info.resolved.get(&e.id) {
+            return Ok(Root::Value(self.resolved(r, &[], e.span)?));
+        }
         match &e.kind {
             ExprKind::Field(base, name) => {
                 let root = self.path(base, steps)?;
@@ -549,10 +631,6 @@ impl Interpreter<'_> {
                 let key = self.expr(index)?;
                 steps.push(Step::Index(key, e.span));
                 Ok(root)
-            }
-            ExprKind::Name(name) if self.slot(name).is_none() && self.consts.contains_key(name) => {
-                let value = self.resolved(&Resolved::Const(name.clone()), &[], e.span)?;
-                Ok(Root::Value(value))
             }
             ExprKind::Name(name) => Ok(self.root(name)),
             ExprKind::This => Ok(self.root("this")),
@@ -572,23 +650,22 @@ impl Interpreter<'_> {
     }
 
     fn write_steps(&mut self, root: &mut Root, steps: &[Step], f: Writer) -> Result<(), Flow> {
+        let mut copied = 0;
         let slot = match root {
             Root::Var(name) => match self.slot(name) {
                 Some(slot) => slot,
-                None => {
-                    return internal(&format!("no variable `{name}` to write"), Span::default());
-                }
+                None => return self.no_variable(name, Span::default()),
             },
             Root::Value(v) => v,
         };
-        let mut next = descend(slot, steps, f)?;
+        let mut next = descend(slot, steps, f, &mut copied)?;
         while let Some((holder, rest)) = next {
             next = match holder {
-                Holder::Record(r) => descend_record(&mut r.borrow_mut(), rest, f)?,
-                Holder::Value(v) => descend(&mut v.borrow_mut(), rest, f)?,
+                Holder::Record(r) => descend_record(&mut r.borrow_mut(), rest, f, &mut copied)?,
+                Holder::Value(v) => descend(&mut v.borrow_mut(), rest, f, &mut copied)?,
             };
         }
-        Ok(())
+        self.spend_on_items(copied, Span::default())
     }
 
     fn read_steps(&mut self, root: &mut Root, steps: &[Step]) -> Eval {
@@ -606,16 +683,35 @@ impl Interpreter<'_> {
                 if let Some(v) = self.const_values.get(key) {
                     return Ok(v.clone());
                 }
-                // A data value can reach itself through a call the checker doesn't follow.
+                if self.failed_consts.contains(key) {
+                    self.failed_const = Some(key.clone());
+                    return panic(Code::const_cycle, span);
+                }
+                // A const can reach itself through a call the checker doesn't follow.
                 if !self.building.insert(key.clone()) {
                     return panic(Code::const_cycle, span);
                 }
                 let value = self.consts[key].value.clone();
+                self.frames.push(Frame {
+                    scopes: vec![HashMap::new()],
+                    captured: None,
+                });
+                let stop_depth = std::mem::replace(&mut self.stop_depth, self.frames.len());
                 let v = self.expr(&value);
+                self.stop_depth = stop_depth;
+                self.frames.pop();
                 self.building.remove(key);
-                let v = v?;
-                self.const_values.insert(key.clone(), v.clone());
-                Ok(v)
+                match v {
+                    Ok(v) => {
+                        self.const_values.insert(key.clone(), v.clone());
+                        Ok(v)
+                    }
+                    Err(flow) => {
+                        self.failed_const.get_or_insert_with(|| key.clone());
+                        self.failed_consts.insert(key.clone());
+                        Err(flow)
+                    }
+                }
             }
             Resolved::Variant(enum_name, name) => {
                 let decl = self.enums[enum_name].clone();
@@ -647,8 +743,13 @@ impl Interpreter<'_> {
                     return panic(Code::stack_overflow, span);
                 }
                 self.depth += 1;
-                let result = self.construct(class_name, args, span);
+                let mut result = self.construct(class_name, args, span);
                 self.depth -= 1;
+                if let Err(Flow::Panic(p)) = &mut result
+                    && !self.building.is_empty()
+                {
+                    p.stack.push(span);
+                }
                 result
             }
             Resolved::Dynamic { .. } => unreachable!("only method calls dispatch at run time"),
@@ -714,11 +815,14 @@ impl Interpreter<'_> {
         span: Span,
         out: &mut String,
     ) -> Result<(), Flow> {
+        self.spend(1, span)?;
+        self.spend_on_text(v, span)?;
         if self.implements(&v.tag(), PRINTABLE) {
             let decl = self.find_method(v, "toString");
             let text = self
                 .run_decl(&decl, Vec::new(), Some(v.clone()), span, &[])?
                 .0;
+            self.spend_on_text(&text, span)?;
             out.push_str(&text.display());
             return Ok(());
         }
@@ -1169,6 +1273,36 @@ impl Interpreter<'_> {
         Ok(true)
     }
 
+    fn spend_on_text(&mut self, value: &Value, span: Span) -> Result<(), Flow> {
+        match value {
+            Value::Str(text) => self.spend((text.len() / BYTES_PER_STEP) as u64, span),
+            _ => Ok(()),
+        }
+    }
+
+    fn spend_on_items(&mut self, items: usize, span: Span) -> Result<(), Flow> {
+        self.spend((items / ITEMS_PER_STEP) as u64, span)
+    }
+
+    fn no_variable<T>(&self, name: &str, span: Span) -> Result<T, Flow> {
+        if self.building.is_empty() {
+            return internal(&format!("no variable `{name}`"), span);
+        }
+        panic(Code::const_uses_top_level, span)
+    }
+
+    fn no_io_in_consts(&self, name: &str, span: Span) -> Result<(), Flow> {
+        if self.building.is_empty() {
+            return Ok(());
+        }
+        Err(Flow::Panic(Panic {
+            code: Code::const_not_constant,
+            span,
+            reason: Some(name.to_string()),
+            stack: Vec::new(),
+        }))
+    }
+
     fn spend(&mut self, steps: u64, span: Span) -> Result<(), Flow> {
         if let Some(left) = &mut self.budget {
             if *left < steps {
@@ -1274,31 +1408,40 @@ impl Interpreter<'_> {
                 if op.is_none()
                     && let Some((last @ Step::Index(key, _), init)) = steps.split_last()
                 {
+                    let mut copied = 0;
                     self.write_steps(&mut root, init, &mut |slot| {
                         through_ref(slot, |slot| match slot {
                             Value::Map(entries) => {
-                                Rc::make_mut(entries).insert(key.clone(), rhs.clone());
+                                let len = entries.len();
+                                own(entries, len, &mut copied).insert(key.clone(), rhs.clone());
                                 Ok(())
                             }
-                            _ => descend(slot, std::slice::from_ref(last), &mut |v| {
-                                *v = rhs.clone();
-                                Ok(())
-                            })
-                            .map(|_| ()),
+                            _ => {
+                                let mut write = |v: &mut Value| {
+                                    *v = rhs.clone();
+                                    Ok(())
+                                };
+                                let last = std::slice::from_ref(last);
+                                descend(slot, last, &mut write, &mut copied).map(|_| ())
+                            }
                         })
                     })?;
+                    self.spend_on_items(copied, *span)?;
                     return Ok(Value::Void);
                 }
+                let mut built = Value::Void;
                 self.write_steps(&mut root, &steps, &mut |slot| {
                     *slot = match op {
                         None => rhs.clone(),
                         Some(op) => {
                             let current = coerce(info, target.id, slot.clone());
-                            arith(*op, current, rhs.clone(), *span)?
+                            built = arith(*op, current, rhs.clone(), *span)?;
+                            built.clone()
                         }
                     };
                     Ok(())
                 })?;
+                self.spend_on_text(&built, *span)?;
                 Ok(Value::Void)
             }
             Stmt::LetPattern {
@@ -1454,7 +1597,7 @@ impl Interpreter<'_> {
             }
             ExprKind::Name(name) => match self.lookup(name) {
                 Some(v) => Ok(uncell(v)),
-                None => internal(&format!("no variable `{name}`"), expr.span),
+                None => self.no_variable(name, expr.span),
             },
             ExprKind::SharedOf(x) => self.shared_of(x),
             ExprKind::As(value, _, is_result) => {
@@ -1606,10 +1749,14 @@ impl Interpreter<'_> {
                     return Ok(dynamic::get(&l, &i));
                 }
                 if let Value::Str(text) = &l {
-                    return Ok(string_index(text, i));
+                    self.spend((text.len() / BYTES_READ_PER_STEP) as u64, expr.span)?;
+                    let found = string_index(text, i);
+                    self.spend_on_text(&found, expr.span)?;
+                    return Ok(found);
                 }
                 if let (Value::List(items), Value::Range(start, end, inclusive)) = (&l, &i) {
                     let (a, b) = check_runtime::clamp(*start, *end, *inclusive, items.len());
+                    self.spend_on_items(b - a, expr.span)?;
                     return Ok(Value::List(Rc::new(items[a..b].to_vec())));
                 }
                 let is_map = matches!(l, Value::Map(_));
@@ -1873,7 +2020,18 @@ impl Interpreter<'_> {
                 {
                     return self.compare_by_method(op, l, r, span);
                 }
-                arith(op, l, r, span)
+                match (&l, &r) {
+                    (Value::List(a), Value::List(b)) if a.len() == b.len() => {
+                        self.spend_on_items(a.len(), span)?;
+                    }
+                    (Value::Str(a), Value::Str(b)) if a.len() == b.len() => {
+                        self.spend((a.len() / BYTES_READ_PER_STEP) as u64, span)?;
+                    }
+                    _ => {}
+                }
+                let value = arith(op, l, r, span)?;
+                self.spend_on_text(&value, span)?;
+                Ok(value)
             }
         }
     }
@@ -1937,6 +2095,7 @@ impl Interpreter<'_> {
             }
             match name.as_str() {
                 "print" => {
+                    self.no_io_in_consts(name, span)?;
                     let v = self.expr(&args[0].value)?;
                     let text = self.text(&v, false, span)?;
                     writeln!(self.output, "{text}").ok();
@@ -1950,6 +2109,7 @@ impl Interpreter<'_> {
                     let Value::List(items) = self.expr(&args[0].value)? else {
                         return Ok(Value::Void);
                     };
+                    self.spend(items.len() as u64, span)?;
                     let set: IndexSet<Value> = items.iter().cloned().collect();
                     return Ok(Value::Set(Rc::new(set)));
                 }
@@ -2058,8 +2218,14 @@ impl Interpreter<'_> {
                 let name = decl.name.rsplit('.').next().unwrap_or(&decl.name);
                 return Ok((self.builtin_method(this, name, values, span)?, Vec::new()));
             };
+            if decl.name.starts_with(HOST_FUNCTIONS) {
+                self.no_io_in_consts(&decl.name[HOST_FUNCTIONS.len()..], span)?;
+            }
             if let Some(this) = this {
                 values.insert(0, this);
+            }
+            if self.budget.is_some() {
+                self.spend(host::steps(&decl.name, &values), span)?;
             }
             let mut io = Io {
                 input: &mut *self.input,
@@ -2068,7 +2234,9 @@ impl Interpreter<'_> {
                 runner: self.runner.as_mut().map(|r| &mut **r as &mut Runner),
                 run_error: &mut self.run_error,
             };
-            return Ok((f(&mut io, values, span)?, Vec::new()));
+            let value = f(&mut io, values, span)?;
+            self.spend_on_text(&value, span)?;
+            return Ok((value, Vec::new()));
         };
         let mut scope: HashMap<String, Value> = decl
             .params
@@ -2244,27 +2412,37 @@ impl Interpreter<'_> {
             let mut arg = values.next();
             let mut item = values.next();
             let mut out = Value::Void;
+            let mut copied = 0;
             self.write_steps(&mut root, &steps, &mut |slot| {
                 through_ref(slot, |slot| {
                     let items = match (slot, arg.take()) {
                         (Value::List(list), a) => {
                             arg = a;
-                            Rc::make_mut(list)
+                            let len = list.len();
+                            own(list, len, &mut copied)
                         }
                         (Value::Map(entries), Some(key)) => {
-                            out = match Rc::make_mut(entries).shift_remove(&key) {
-                                Some(v) => Value::Some(Rc::new(v)),
+                            let len = entries.len();
+                            let removed = own(entries, len, &mut copied).shift_remove_full(&key);
+                            out = match removed {
+                                Some((i, _, v)) => {
+                                    copied += len - i;
+                                    Value::Some(Rc::new(v))
+                                }
                                 None => Value::None,
                             };
                             return Ok(());
                         }
                         (Value::Set(set), Some(item)) => {
-                            let set = Rc::make_mut(set);
+                            let len = set.len();
+                            let set = own(set, len, &mut copied);
                             out = if name == "add" {
                                 set.insert(item);
                                 Value::Void
                             } else {
-                                Value::Bool(set.shift_remove(&item))
+                                let removed = set.shift_remove_full(&item);
+                                copied += removed.as_ref().map_or(0, |(i, _)| len - i);
+                                Value::Bool(removed.is_some())
                             };
                             return Ok(());
                         }
@@ -2282,12 +2460,16 @@ impl Interpreter<'_> {
                         }
                         ("pop", _) => items.pop().map_or(Value::None, |v| Value::Some(Rc::new(v))),
                         ("removeAt", Some(Value::Int(i))) => match usize::try_from(i) {
-                            Ok(i) if i < items.len() => Value::Some(Rc::new(items.remove(i))),
+                            Ok(i) if i < items.len() => {
+                                copied += items.len() - i;
+                                Value::Some(Rc::new(items.remove(i)))
+                            }
                             _ => Value::None,
                         },
                         ("insert", Some(Value::Int(i))) => {
                             match (usize::try_from(i), item.take()) {
                                 (Ok(i), Some(v)) if i <= items.len() => {
+                                    copied += items.len() - i;
                                     items.insert(i, v);
                                     Value::Void
                                 }
@@ -2299,6 +2481,7 @@ impl Interpreter<'_> {
                     Ok(())
                 })
             })?;
+            self.spend_on_items(copied, span)?;
             return Ok(out);
         }
         let r = deref(self.expr(recv)?);

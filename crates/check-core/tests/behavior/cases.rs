@@ -654,7 +654,7 @@ fn init_runs_after_the_fields_are_set() {
 }
 
 #[test]
-fn consts_are_constant_and_never_circular() {
+fn a_const_can_read_others_but_never_itself() {
     assert_eq!(
         output("class Game {\n  const max = 10\n  const half = max div 2\n}\nprint(Game.half)"),
         "5"
@@ -664,9 +664,324 @@ fn consts_are_constant_and_never_circular() {
         "const_cycle"
     );
     assert_eq!(
-        first_error("enum E {\n  A\n  const a = input()\n}"),
-        "const_not_constant"
+        first_error("func f() -> Int { a }\nconst b = f()\nconst a = b + 1"),
+        "const_cycle"
     );
+}
+
+#[test]
+fn a_const_can_go_anywhere_at_the_top_level_and_call_functions() {
+    let src = "print(area)
+func square(n: Int) -> Int { n * n }
+const area = square(side)
+const side: Int = 12
+const total = {
+  var t = 0
+  for i in 1..=10 { t += i }
+  t
+}
+class Game {
+  const names = [\"a\", \"b\"].map(func(s) => s.upper())
+  const best = max(square(3), 4)
+}
+const add = func(n: Int) => n + area
+const big = [3, 1, 2].sorted().filter(func(n) => n > 1)
+func half() -> Int { total div 2 }
+print(total)
+print(Game.names)
+print(Game.best + half())
+print(add(1))
+print(big)";
+    assert_eq!(output(src), "144\n55\n[\"A\", \"B\"]\n36\n145\n[2, 3]");
+    assert_eq!(
+        first_error("func f() {\n  const x = 3\n}"),
+        "unexpected_token"
+    );
+}
+
+#[test]
+fn a_units_consts_are_seen_where_its_functions_are() {
+    let unit = (
+        "game/rules.check",
+        "const lives = start() + 1\nprivate const hidden = 2\nfunc start() -> Int { hidden }",
+    );
+    let main = |code: &str| ("main.check", format!("import \"game/\"\n{code}"));
+    let reads = main("const all = lives * 2\nprint(all)\nprint(lives)");
+    assert_eq!(files_output(&[(reads.0, &reads.1), unit]), "6\n3");
+    let private = main("print(hidden)");
+    assert_eq!(
+        files_error(&[(private.0, &private.1), unit]),
+        "private_name"
+    );
+}
+
+#[test]
+fn a_const_cant_do_io_even_through_a_function() {
+    for (value, name) in [
+        ("input()", "input"),
+        ("random(1..=6)", "random"),
+        ("randomFloat()", "randomFloat"),
+        ("say(3)", "print"),
+        ("[1, 2].map(say)", "print"),
+    ] {
+        let src = format!("func say(n: Int) -> Int {{\n  print(n)\n  n\n}}\nconst x = {value}");
+        assert_eq!(first_error(&src), "const_not_constant", "{value}");
+        assert_eq!(first_error_detail(&src).as_deref(), Some(name), "{value}");
+    }
+    let later = "const say = func(n: Int) { print(n) }\nsay(3)";
+    assert_eq!(output(later), "3");
+}
+
+#[test]
+fn a_const_cant_use_a_top_level_variable_even_through_a_function() {
+    let globals = "let rate = 3\nvar n = 0\nlet (a, b) = (1, 2)
+func getRate() -> Int { rate }
+func twice() -> Int { getRate() * 2 }
+func bump() -> Int {\n  n += 1\n  n\n}\nprint(twice())\n";
+    for value in [
+        "rate",
+        "getRate()",
+        "twice()",
+        "bump()",
+        "a + 1",
+        "{ n = 2\n  3 }",
+    ] {
+        for src in [
+            format!("{globals}const x = {value}"),
+            format!("const x = {value}\n{globals}"),
+            format!("print(x)\n{globals}const x = {value}"),
+        ] {
+            let errors = diagnostics(&src, Severity::Error);
+            assert_eq!(errors, ["const_uses_top_level"], "{src}");
+        }
+    }
+    let methods = "let rate = 3\nclass V(n: Int)
+implement Comparable for V {\n  func compare(other: V) -> Ordering { rate.compare(other.n) }\n}
+implement Printable for V {\n  func toString() -> String { \"{rate}\" }\n}\n";
+    for value in ["V(1) < V(2)", "\"{V(1)}\""] {
+        let src = format!("{methods}const x = {value}");
+        assert_eq!(first_error(&src), "const_uses_top_level", "{value}");
+    }
+}
+
+#[test]
+fn a_units_functions_see_its_const_and_not_the_entrys_variable() {
+    let unit = (
+        "game/rules.check",
+        "shared class Score(var n: Int)\nprivate const lives = 3\nconst score = Score(0)
+func start() -> Int { lives }
+func add() -> Int {\n  score.n += lives\n  let f = func() => score.n\n  f()\n}",
+    );
+    let main = "import \"game/\"\nlet lives = \"x\"\nvar score = \"y\"\nprint(start())\nprint(add())\nscore += lives\nprint(score)";
+    assert_eq!(files_output(&[("main.check", main), unit]), "3\n3\nyx");
+}
+
+#[test]
+fn part_of_a_shared_class_const_or_result_can_be_changed_in_place() {
+    let src = "shared class Bag(var n: Int, var items: List<Int> = [1, 2])
+enum Game {\n  A\n  const store = Bag(0)\n}
+const bag = Bag(4)\nvar log = \"\"
+func note(s: String) -> Int {\n  log += s\n  1\n}
+func get() -> Bag {\n  log += \"get \"\n  bag\n}
+func twice(ref x: Int) { x *= 2 }
+func mix(a: Int, ref x: Int, b: Int) { x += a * 10 + b }
+const n = {\n  Game.store.n += 1\n  Game.store.n\n}
+Game.store.n += n\nGame.store.items.push(9)\nprint(Game.store)
+twice(bag.n)\ntwice(bag.items[0])\ntwice(get().n)\nprint(bag)
+mix(note(\"a \"), get().n, note(\"b \"))\nmix(b = note(\"c \"), x = get().n, a = note(\"d \"))
+twice(get().items[note(\"e \")])\nget().items[note(\"f \")] = 7\nprint(bag)\nprint(log)";
+    assert_eq!(
+        output(src),
+        "Bag(n = 2, items = [1, 2, 9])\nBag(n = 16, items = [2, 2])\nBag(n = 38, items = [2, 7])\nget a get b c get d get e get f"
+    );
+}
+
+#[test]
+fn an_empty_const_works_unused() {
+    assert_eq!(output("const e = []\nconst n = None\nprint(1)"), "1");
+}
+
+#[test]
+fn a_const_means_the_same_wherever_its_first_read() {
+    let consts = "const n = try Int.parse(\"5\")\nconst total = {\n  var t = 0\n  for i in 1..=n { t += i }\n  t\n}\n";
+    for reader in [
+        "print(n + total)",
+        "func f() -> Int { n + total }\nprint(f())",
+        "func f() -> Int {\n  let g = func() => n + total\n  g()\n}\nprint(f())",
+        "func f(x: Int = n + total) -> Int { x }\nprint(f())",
+        "for _ in 0..1 { print(n + total) }",
+    ] {
+        assert_eq!(output(&format!("{consts}{reader}")), "20", "{reader}");
+        assert_eq!(output(&format!("{reader}\n{consts}")), "20", "{reader}");
+    }
+    for reader in ["", "print(bad)", "func f() -> Int { bad }"] {
+        let returns = format!("const bad = {{ return 3 }}\n{reader}");
+        assert_eq!(first_error(&returns), "return_outside_function", "{reader}");
+        let bound = format!("class Foo(a: Int)\nconst bad = max(Foo(1), Foo(2)).a\n{reader}");
+        assert_eq!(first_error(&bound), "unmet_constraint", "{reader}");
+        let breaks = format!("const bad = {{ break }}\nfor _ in 0..1 {{ print(1) }}\n{reader}");
+        assert_eq!(first_error(&breaks), "break_outside_loop", "{reader}");
+    }
+}
+
+#[test]
+fn a_const_needs_a_name_and_a_value_of_its_own() {
+    for src in [
+        "const lives = 3\nlet lives = 5",
+        "let lives = 5\nconst lives = 3",
+        "const lives = 3\nconst lives = 4",
+        "const lives = 3\nfunc lives() -> Int { 1 }",
+        "class Lives(n: Int)\nconst Lives = 3",
+    ] {
+        assert_eq!(first_error(src), "duplicate_name", "{src}");
+    }
+    assert_eq!(first_error("const None = 1"), "redefined_builtin");
+    assert_eq!(first_error("const x = assert(true)"), "no_value_to_bind");
+    assert_eq!(first_error("const x = 1\nx = 2"), "assign_to_let");
+    assert_eq!(
+        warnings("const x = 1\nfunc f() -> Int {\n  let x = 2\n  x\n}\nprint(f())"),
+        ["shadowed_name"]
+    );
+}
+
+#[test]
+fn consts_can_change_each_other_through_a_shared_class() {
+    let src = "shared class Counter {\n  var n: Int = 0\n  func next() -> Int {\n    this.n += 1\n    this.n\n  }\n}
+const counter = Counter()\nconst a = counter.next()\nconst b = 1 div (counter.next() - 1)
+print([a, b, counter.next()])";
+    assert_eq!(output(src), "[1, 1, 3]");
+}
+
+fn const_errors(files: &[(&str, &str)]) -> Vec<(String, String, Vec<String>)> {
+    let (report, _) = run_files(files, false);
+    assert!(matches!(report.outcome, Outcome::CheckFailed));
+    let text = |s| report.sources.text(s).to_string();
+    (report.diagnostics.iter())
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| {
+            let calls = d.calls.iter().map(|&s| text(s)).collect();
+            (d.code.to_string(), text(d.span), calls)
+        })
+        .collect()
+}
+
+#[test]
+fn a_failing_consts_error_points_into_its_value() {
+    let share = "func share(c: Int, p: Int) -> Int { c div p }\n";
+    for (src, code, marked, calls) in [
+        ("const x = 1 div 0", "division_by_zero", "1 div 0", vec![]),
+        (
+            "const xs = [share(1, 1), share(1, 0)]",
+            "division_by_zero",
+            "share(1, 0)",
+            vec!["c div p"],
+        ),
+        (
+            "class Config {\n  let n: Int = share(1, 0)\n  func get() -> Int { this.n }\n}\nconst c = Config()",
+            "division_by_zero",
+            "Config()",
+            vec!["c div p", "share(1, 0)"],
+        ),
+        (
+            "func one(n: Int = 1 div 0) -> Int { n }\nconst c = one() + 1",
+            "division_by_zero",
+            "one() + 1",
+            vec!["1 div 0"],
+        ),
+        (
+            "func small(n: Int) -> Int {\n  assert(n < 3, \"too big\")\n  n\n}\nconst n = small(4)",
+            "assert_failed",
+            "small(4)",
+            vec!["assert(n < 3, \"too big\")"],
+        ),
+        (
+            "const n = try Int.parse(\"x\")",
+            "data_try_failed",
+            "try Int.parse(\"x\")",
+            vec![],
+        ),
+        ("const n = { loop { } }", "out_of_steps", "loop { }", vec![]),
+        (
+            "enum E {\n  A\n  const big = 9223372036854775807 + 1\n}",
+            "integer_overflow",
+            "9223372036854775807 + 1",
+            vec![],
+        ),
+    ] {
+        let calls = calls.iter().map(|c| c.to_string()).collect();
+        assert_eq!(
+            const_errors(&[("main.check", &format!("{share}{src}"))]),
+            [(code.to_string(), marked.to_string(), calls)],
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_failing_data_file_is_an_error_where_it_failed() {
+    let code = (
+        "game/item.check",
+        "class Item {\n  let price: Int\n  init { if this.price < 0 { panic(\"price\") } }\n}\nfunc half(n: Int) -> Int { 10 div n }",
+    );
+    let main = ("main.check", "import \"game/\"\nprint(1)");
+    let list = ("game/items.con", "[\n  Item(1)\n  Item(-1)\n]");
+    let errors = const_errors(&[main, code, list]);
+    assert_eq!((&*errors[0].0, &*errors[0].1), ("panic_called", "Item(-1)"));
+    let lines = ("game/lines.conx", "[half(5), half(0)]");
+    let errors = const_errors(&[main, code, lines]);
+    assert_eq!(
+        errors,
+        [(
+            "division_by_zero".to_string(),
+            "half(0)".to_string(),
+            vec!["10 div n".to_string()]
+        )]
+    );
+}
+
+#[test]
+fn one_failing_const_gives_one_error() {
+    let marked = |src: &str| -> Vec<String> {
+        let errors = const_errors(&[("main.check", src)]);
+        errors.into_iter().map(|(_, marked, _)| marked).collect()
+    };
+    let reads = "const c = b + 1\nconst b = f()\nfunc f() -> Int { a }\nconst a = 1 div 0\nconst d = 2 div 0";
+    assert_eq!(marked(reads), ["1 div 0", "2 div 0"]);
+    let endless = "const a = { loop { } }\nconst b = 1 div 0";
+    assert_eq!(marked(endless), ["loop { }"]);
+}
+
+#[test]
+fn a_const_that_builds_something_huge_runs_out_of_steps() {
+    for huge in [
+        "(0..100000000000).toList()",
+        "(0..100000000000).step(2)",
+        "{\n  var t = \"xxx\"\n  for _ in 0..7 { t = t.replace(\"x\", t) }\n  t\n}",
+        "{\n  var l = [0]\n  for i in 0..40000 { l.insert(0, i) }\n  l\n}",
+        "{\n  var l = (0..40000).toList()\n  while l.length() > 0 { l = l[1..] }\n  l\n}",
+        "(0..40000).toList().fold([], func(l, x) {\n  var out = l\n  out.push(x)\n  out\n})",
+        "{\n  var t = \"x\"\n  for _ in 0..20 { t += t }\n  let l = (0..1000).toList().map(func(_) => t)\n  \"{l}\"\n}",
+    ] {
+        let src = format!("const s = {huge}");
+        assert_eq!(first_error(&src), "out_of_steps", "{huge}");
+    }
+    let removals = "const s = {\n  var s = Set((0..100000).toList())\n  for i in 0..20000 {\n    s.remove(-1)\n    s.remove(99999 - i)\n  }\n  s.length()\n}\nprint(s)";
+    assert_eq!(output(removals), "80000");
+    let step = "const s = (0..100000000000).step(0)";
+    assert_eq!(first_error(step), "step_not_positive");
+
+    for double in [
+        "t = t + t",
+        "t += t",
+        "t = \"{t}{t}\"",
+        "t = t.replace(\"x\", \"xx\")",
+    ] {
+        let src =
+            format!("const s = {{\n  var t = \"x\"\n  for _ in 0..60 {{ {double} }}\n  t\n}}");
+        assert_eq!(first_error(&src), "out_of_steps", "{double}");
+    }
+    let lines = "const s = {\n  var t = \"\"\n  for i in 0..5000 { t += \"{i},\" }\n  t.length()\n}\nprint(s)";
+    assert_eq!(output(lines), "23890");
 }
 
 #[test]
@@ -736,12 +1051,6 @@ fn building_an_object_counts_toward_the_call_limit() {
         .expect("spawn")
         .join()
         .expect("test thread");
-}
-
-#[test]
-fn consts_are_computed_before_the_program_runs() {
-    let src = "enum E {\n  A\n  const big = 9223372036854775807 + 1\n}\nprint(\"start\")";
-    panics_with(src, "integer_overflow");
 }
 
 #[test]
@@ -1624,7 +1933,7 @@ fn data_values_cant_depend_on_each_other_in_a_loop() {
     let a = ("game/a.conx", "c + 1");
     let (report, _) = run_files(&[main, code, a, c], false);
     assert!(
-        matches!(report.outcome, Outcome::Panicked(_)),
+        matches!(report.outcome, Outcome::CheckFailed),
         "a cycle through a call"
     );
 }
@@ -1914,22 +2223,15 @@ fn a_con_file_cant_call_a_static_method() {
 }
 
 #[test]
-fn data_values_are_built_in_load_order() {
-    let say = (
-        "x/say.check",
-        "func say(s: String) -> Int {\n  print(s)\n  1\n}",
-    );
-    let tell = (
-        "y/tell.check",
-        "func tell(s: String) -> Int {\n  print(s)\n  1\n}",
-    );
-    let b = ("x/b.conx", "say(\"b\")");
-    let a = ("y/a.conx", "tell(\"a\")");
-    let main = (
-        "main.check",
-        "import \"x/\"\nimport \"y/\"\nprint(\"main\")",
-    );
-    assert_eq!(files_output(&[main, say, b, tell, a]), "b\na\nmain");
+fn failing_data_values_are_reported_in_load_order() {
+    let b = ("x/b.conx", "1 div zero");
+    let a = ("y/a.conx", "try Int.parse(none)");
+    let x = ("x/x.check", "const zero = 0");
+    let y = ("y/y.check", "const none = \"\"");
+    let main = ("main.check", "import \"x/\"\nimport \"y/\"\nprint(1)");
+    let errors = const_errors(&[main, b, a, x, y]);
+    let codes: Vec<&str> = errors.iter().map(|(code, ..)| &**code).collect();
+    assert_eq!(codes, ["division_by_zero", "data_try_failed"]);
 }
 
 #[test]
@@ -4629,12 +4931,12 @@ fn run_gives_a_programs_output_or_the_error_it_stopped_with() {
 }
 
 #[test]
-fn a_const_that_panics_fails_every_test_the_same_way() {
-    let results = failures(
-        "class Game {\n  const bad = 1 div 0\n}\ntest func usesIt() { expect(Game.bad, 1) }\ntest func doesnt() { expect(1, 1) }",
-    );
-    assert_eq!(failure_code(&results[0].1), Some("division_by_zero"));
-    assert_eq!(results[0].1, results[1].1);
+fn no_test_runs_when_a_const_fails() {
+    let src = "class Game {\n  const bad = 1 div 0\n}\ntest func doesnt() { expect(1, 1) }";
+    let files = MemFiles([("test.check".to_string(), src.to_string())].into());
+    let report = run_tests("test.check", files);
+    assert!(report.tests.is_empty());
+    assert_eq!(report.diagnostics[0].code, Code::division_by_zero);
 }
 
 #[test]
