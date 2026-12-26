@@ -77,6 +77,9 @@ pub struct Interpreter<'a> {
     enums: HashMap<String, Rc<EnumDecl>>,
     consts: HashMap<String, ConstDecl>,
     const_values: HashMap<String, Value>,
+    /// The const whose own value failed, while the failure passes through consts that read it.
+    failed_const: Option<String>,
+    failed_consts: HashSet<String>,
     building: HashSet<String>,
     globals: HashMap<String, Value>,
     frames: Vec<Frame>,
@@ -118,6 +121,9 @@ pub const BUILT_IN_METHODS: &[&str] = &[
 
 /// The step budget for consts and data values, so loading data can't hang a host.
 const DATA_BUDGET: u64 = 10_000_000;
+const BYTES_PER_STEP: usize = 32;
+/// Starts the name of each function that reaches the host.
+const HOST_FUNCTIONS: &str = "check.cli.";
 
 pub fn run(
     program: &[Stmt],
@@ -188,6 +194,54 @@ pub fn run_test(
     }
 }
 
+/// Why a const or data value couldn't be worked out.
+pub struct ConstFailure {
+    pub value: Span,
+    pub panic: Panic,
+}
+
+/// Works out every const and data value, in the order a run builds them, and returns those that
+/// fail on their own: not the ones that only read a failed one, nor any after steps run out.
+pub fn const_failures(program: &[Stmt], library: &[Stmt], info: &Info) -> Vec<ConstFailure> {
+    let (mut input, mut output) = (std::io::empty(), std::io::sink());
+    let (mut interp, order) = declared(program, library, info, 0, &mut input, &mut output);
+    let mut failures: Vec<ConstFailure> = Vec::new();
+    let mut known = HashSet::new();
+    for key in order {
+        let Err(flow) = interp.resolved(&Resolved::Const(key), &[], Span::default()) else {
+            continue;
+        };
+        let failed = interp.failed_const.take().expect("the const that failed");
+        let Some(panic) = const_panic(flow) else {
+            continue;
+        };
+        let out_of_steps = panic.code == Code::out_of_steps;
+        let value = interp.consts[&failed].value.span;
+        if !known.contains(&failed) {
+            failures.push(ConstFailure { value, panic });
+        }
+        known.clone_from(&interp.failed_consts);
+        if out_of_steps {
+            break;
+        }
+    }
+    failures
+}
+
+/// How a const's value failed, with a failed `try` as a panic.
+fn const_panic(flow: Flow) -> Option<Panic> {
+    match flow {
+        Flow::Panic(p) => Some(p),
+        Flow::Stop(span, reason) => Some(Panic {
+            code: Code::data_try_failed,
+            span,
+            reason,
+            stack: Vec::new(),
+        }),
+        _ => None,
+    }
+}
+
 /// The value of the data const whose value is node `id`.
 pub fn eval_data(
     program: &[Stmt],
@@ -198,16 +252,7 @@ pub fn eval_data(
     let (mut input, mut output) = (std::io::empty(), std::io::sink());
     let mut interp = match start(program, library, info, 0, &mut input, &mut output) {
         Ok(interp) => interp,
-        Err(Flow::Stop(span, reason)) => {
-            return Err(Panic {
-                code: Code::data_try_failed,
-                span,
-                reason,
-                stack: Vec::new(),
-            });
-        }
-        Err(Flow::Panic(p)) => return Err(p),
-        Err(_) => unreachable!("start returns only stops and panics"),
+        Err(flow) => return Err(const_panic(flow).expect("start returns only stops and panics")),
     };
     let name = program.iter().find_map(|s| match s {
         Stmt::Data(d) if d.value.id == id => Some(&d.name),
@@ -225,6 +270,27 @@ fn start<'a>(
     input: &'a mut dyn BufRead,
     output: &'a mut dyn Write,
 ) -> Result<Interpreter<'a>, Flow> {
+    let (mut interp, order) = declared(program, library, info, seed, input, output);
+    for key in order {
+        if let Err(e @ (Flow::Panic(_) | Flow::Stop(..))) =
+            interp.resolved(&Resolved::Const(key), &[], Span::default())
+        {
+            return Err(e);
+        }
+    }
+    Ok(interp)
+}
+
+/// An interpreter with the program's declarations added, and the order to build its consts in:
+/// data values in load order, after member consts.
+fn declared<'a>(
+    program: &[Stmt],
+    library: &[Stmt],
+    info: &'a Info,
+    seed: u64,
+    input: &'a mut dyn BufRead,
+    output: &'a mut dyn Write,
+) -> (Interpreter<'a>, Vec<String>) {
     let mut interp = Interpreter {
         info,
         funcs: HashMap::new(),
@@ -232,6 +298,8 @@ fn start<'a>(
         enums: HashMap::new(),
         consts: HashMap::new(),
         const_values: HashMap::new(),
+        failed_const: None,
+        failed_consts: HashSet::new(),
         building: HashSet::new(),
         globals: HashMap::new(),
         frames: vec![Frame::default()],
@@ -246,7 +314,6 @@ fn start<'a>(
         run_error: None,
         stop_depth: 1,
     };
-    // Data values are built in load order, after member consts.
     let mut data = Vec::new();
     for stmt in library.iter().chain(program) {
         match stmt {
@@ -285,14 +352,8 @@ fn start<'a>(
     let mut consts: Vec<String> = interp.consts.keys().cloned().collect();
     consts.retain(|k| !data.contains(k));
     consts.sort();
-    for key in consts.into_iter().chain(data) {
-        if let Err(e @ (Flow::Panic(_) | Flow::Stop(..))) =
-            interp.resolved(&Resolved::Const(key), &[], Span::default())
-        {
-            return Err(e);
-        }
-    }
-    Ok(interp)
+    consts.extend(data);
+    (interp, consts)
 }
 
 /// A case the checker should have ruled out, returned as an error rather than a wrong value.
@@ -606,16 +667,36 @@ impl Interpreter<'_> {
                 if let Some(v) = self.const_values.get(key) {
                     return Ok(v.clone());
                 }
-                // A data value can reach itself through a call the checker doesn't follow.
+                if self.failed_consts.contains(key) {
+                    self.failed_const = Some(key.clone());
+                    return panic(Code::const_cycle, span);
+                }
+                // A const can reach itself through a call the checker doesn't follow.
                 if !self.building.insert(key.clone()) {
                     return panic(Code::const_cycle, span);
                 }
                 let value = self.consts[key].value.clone();
+                // A failed `try` in a const stops there, wherever the const is first read.
+                self.frames.push(Frame {
+                    scopes: vec![HashMap::new()],
+                    captured: None,
+                });
+                let stop_depth = std::mem::replace(&mut self.stop_depth, self.frames.len());
                 let v = self.expr(&value);
+                self.stop_depth = stop_depth;
+                self.frames.pop();
                 self.building.remove(key);
-                let v = v?;
-                self.const_values.insert(key.clone(), v.clone());
-                Ok(v)
+                match v {
+                    Ok(v) => {
+                        self.const_values.insert(key.clone(), v.clone());
+                        Ok(v)
+                    }
+                    Err(flow) => {
+                        self.failed_const.get_or_insert_with(|| key.clone());
+                        self.failed_consts.insert(key.clone());
+                        Err(flow)
+                    }
+                }
             }
             Resolved::Variant(enum_name, name) => {
                 let decl = self.enums[enum_name].clone();
@@ -647,8 +728,14 @@ impl Interpreter<'_> {
                     return panic(Code::stack_overflow, span);
                 }
                 self.depth += 1;
-                let result = self.construct(class_name, args, span);
+                let mut result = self.construct(class_name, args, span);
                 self.depth -= 1;
+                // So a failing field default or `init` is traced to the const that made the object.
+                if let Err(Flow::Panic(p)) = &mut result
+                    && !self.building.is_empty()
+                {
+                    p.stack.push(span);
+                }
                 result
             }
             Resolved::Dynamic { .. } => unreachable!("only method calls dispatch at run time"),
@@ -1169,6 +1256,26 @@ impl Interpreter<'_> {
         Ok(true)
     }
 
+    /// Spends steps on a string just built, so a loop that doubles one can't use up memory.
+    fn spend_on_text(&mut self, value: &Value, span: Span) -> Result<(), Flow> {
+        match value {
+            Value::Str(text) => self.spend((text.len() / BYTES_PER_STEP) as u64, span),
+            _ => Ok(()),
+        }
+    }
+
+    fn no_io_in_consts(&self, name: &str, span: Span) -> Result<(), Flow> {
+        if self.building.is_empty() {
+            return Ok(());
+        }
+        Err(Flow::Panic(Panic {
+            code: Code::const_not_constant,
+            span,
+            reason: Some(name.to_string()),
+            stack: Vec::new(),
+        }))
+    }
+
     fn spend(&mut self, steps: u64, span: Span) -> Result<(), Flow> {
         if let Some(left) = &mut self.budget {
             if *left < steps {
@@ -1289,16 +1396,19 @@ impl Interpreter<'_> {
                     })?;
                     return Ok(Value::Void);
                 }
+                let mut built = Value::Void;
                 self.write_steps(&mut root, &steps, &mut |slot| {
                     *slot = match op {
                         None => rhs.clone(),
                         Some(op) => {
                             let current = coerce(info, target.id, slot.clone());
-                            arith(*op, current, rhs.clone(), *span)?
+                            built = arith(*op, current, rhs.clone(), *span)?;
+                            built.clone()
                         }
                     };
                     Ok(())
                 })?;
+                self.spend_on_text(&built, *span)?;
                 Ok(Value::Void)
             }
             Stmt::LetPattern {
@@ -1450,7 +1560,9 @@ impl Interpreter<'_> {
                         }
                     }
                 }
-                Ok(Value::Str(out.into()))
+                let text = Value::Str(out.into());
+                self.spend_on_text(&text, expr.span)?;
+                Ok(text)
             }
             ExprKind::Name(name) => match self.lookup(name) {
                 Some(v) => Ok(uncell(v)),
@@ -1873,7 +1985,9 @@ impl Interpreter<'_> {
                 {
                     return self.compare_by_method(op, l, r, span);
                 }
-                arith(op, l, r, span)
+                let value = arith(op, l, r, span)?;
+                self.spend_on_text(&value, span)?;
+                Ok(value)
             }
         }
     }
@@ -1937,6 +2051,7 @@ impl Interpreter<'_> {
             }
             match name.as_str() {
                 "print" => {
+                    self.no_io_in_consts(name, span)?;
                     let v = self.expr(&args[0].value)?;
                     let text = self.text(&v, false, span)?;
                     writeln!(self.output, "{text}").ok();
@@ -2058,6 +2173,9 @@ impl Interpreter<'_> {
                 let name = decl.name.rsplit('.').next().unwrap_or(&decl.name);
                 return Ok((self.builtin_method(this, name, values, span)?, Vec::new()));
             };
+            if decl.name.starts_with(HOST_FUNCTIONS) {
+                self.no_io_in_consts(&decl.name[HOST_FUNCTIONS.len()..], span)?;
+            }
             if let Some(this) = this {
                 values.insert(0, this);
             }
@@ -2068,7 +2186,9 @@ impl Interpreter<'_> {
                 runner: self.runner.as_mut().map(|r| &mut **r as &mut Runner),
                 run_error: &mut self.run_error,
             };
-            return Ok((f(&mut io, values, span)?, Vec::new()));
+            let value = f(&mut io, values, span)?;
+            self.spend_on_text(&value, span)?;
+            return Ok((value, Vec::new()));
         };
         let mut scope: HashMap<String, Value> = decl
             .params

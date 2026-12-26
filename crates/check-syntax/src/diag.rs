@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::copy::Text;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Span {
     pub start: usize,
@@ -134,6 +136,7 @@ codes! {
     or_pattern_bindings,
     let_else_can_finish,
     const_not_constant,
+    const_uses_top_level,
     const_cycle,
     missing_import,
     folder_without_slash,
@@ -240,6 +243,8 @@ pub struct Diagnostic {
     pub span: Span,
     pub severity: Severity,
     pub detail: Option<String>,
+    /// For a const that failed: where it failed, then the calls out to `span`.
+    pub calls: Vec<Span>,
     /// The tidy fix, applied all together; empty when there's no one obvious fix.
     pub fix: Vec<Edit>,
     pub quick_fix_only: bool,
@@ -252,6 +257,7 @@ impl Diagnostic {
             span,
             severity: Severity::Error,
             detail: None,
+            calls: Vec::new(),
             fix: Vec::new(),
             quick_fix_only: false,
         }
@@ -263,6 +269,7 @@ impl Diagnostic {
             span,
             severity: Severity::Warning,
             detail: None,
+            calls: Vec::new(),
             fix: Vec::new(),
             quick_fix_only: false,
         }
@@ -299,6 +306,7 @@ impl Diagnostic {
             .unwrap_or_default();
         let head = paint(style, format!("{kind}[{}]", self.code));
         let message = paint("1", format!(": {}{detail}", self.code.message()));
+        let calls = calls_text(&self.calls, sources);
         let file = sources.file(self.span.start);
         if let Some(value) = file.value_path(self.span.start) {
             let at = if value.is_empty() {
@@ -307,7 +315,7 @@ impl Diagnostic {
                 format!(": {value}")
             };
             let arrow = paint("1;34", "-->".to_string());
-            return format!("{head}{message}\n{arrow} {}{at}\n", file.path);
+            return format!("{head}{message}\n{arrow} {}{at}\n{calls}", file.path);
         }
         let (path, line, col, text) = sources.locate(self.span.start);
         let width = (self
@@ -318,7 +326,7 @@ impl Diagnostic {
         .max(1);
         let gutter = " ".repeat(line.to_string().len());
         format!(
-            "{head}{message}\n{arrow} {path}:{line}:{col}\n{empty}\n{number} {text}\n{bar} {pad}{marks}\n",
+            "{head}{message}\n{arrow} {path}:{line}:{col}\n{empty}\n{number} {text}\n{bar} {pad}{marks}\n{calls}",
             arrow = paint("1;34", format!("{gutter}-->")),
             empty = paint("1;34", format!("{gutter} |")),
             number = paint("1;34", format!("{line} |")),
@@ -327,6 +335,27 @@ impl Diagnostic {
             marks = paint(style, "^".repeat(width)),
         )
     }
+}
+
+/// A line for each call, innermost first, leaving out the middle of a long list.
+pub fn calls_text(calls: &[Span], sources: &Sources) -> String {
+    let mut text = String::new();
+    let shown = 10;
+    for (i, call) in calls.iter().enumerate() {
+        if calls.len() > shown * 2 && i >= shown && i < calls.len() - shown {
+            if i == shown {
+                let left_out = calls.len() - shown * 2;
+                let line = Text::calls_left_out
+                    .get()
+                    .replace("{count}", &left_out.to_string());
+                text.push_str(&format!("    {line}\n"));
+            }
+            continue;
+        }
+        let (path, line, col, _) = sources.locate(call.start);
+        text.push_str(&format!("    at {path}:{line}:{col}\n"));
+    }
+    text
 }
 
 pub struct Source {

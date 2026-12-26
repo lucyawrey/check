@@ -151,7 +151,7 @@ fn qualify(namespace: &str, name: &str) -> String {
     }
 }
 
-fn top_level_names(stmts: &[Stmt]) -> HashSet<String> {
+pub(crate) fn top_level_names(stmts: &[Stmt]) -> HashSet<String> {
     let mut names = HashSet::new();
     for stmt in stmts {
         match stmt {
