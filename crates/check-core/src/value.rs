@@ -160,6 +160,7 @@ pub enum Value {
     Cell(Rc<RefCell<Value>>),
     Variant(Rc<Record>),
     Record(Rc<Record>),
+    Param(Rc<str>),
     Void,
 }
 
@@ -296,7 +297,7 @@ impl Value {
             Value::Cell(v) => v.borrow().tag(),
             Value::Object(r) | Value::Variant(r) | Value::Record(r) => r.ty.clone(),
             Value::Range(..) => "Range".into(),
-            Value::Func(_) | Value::Void => "".into(),
+            Value::Func(_) | Value::Param(_) | Value::Void => "".into(),
         }
     }
 
@@ -353,7 +354,7 @@ impl Value {
                 Err(_) => out.push_str("..."),
             },
             Value::Variant(r) => done(r.write_with(false, out, field)),
-            Value::Void => {}
+            Value::Param(_) | Value::Void => {}
         });
     }
 }

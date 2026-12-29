@@ -612,12 +612,28 @@ impl Checker<'_> {
         for name in names {
             self.ensure_checked(&name, Span::default());
         }
+        self.component_literals(program);
         self.uses_of_top_level(&consts);
         self.report_changes(interface_methods);
         self.info.shapes = self.shapes();
         self.changed_copies(program);
         self.finish_scope();
         self.record_signatures();
+    }
+
+    fn component_literals(&mut self, program: &[Stmt]) {
+        for stmt in program {
+            let Stmt::Class(class) = stmt else { continue };
+            let Some(body) = class.component_body() else {
+                continue;
+            };
+            let defaults = class.fields.iter().filter_map(|f| f.default.as_ref());
+            for value in defaults.chain(&body.body) {
+                if let Some(bad) = self.non_literal(value) {
+                    self.error(Code::code_in_component, bad.span);
+                }
+            }
+        }
     }
 
     fn record_signatures(&mut self) {
@@ -1165,6 +1181,8 @@ impl Checker<'_> {
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => None,
             ExprKind::Str(_) => None,
+            ExprKind::Spread(x) => self.non_literal(x),
+            ExprKind::Field(x, _) if matches!(x.kind, ExprKind::This) => None,
             ExprKind::Unary(UnOp::Neg, x)
                 if matches!(x.kind, ExprKind::Int(_) | ExprKind::Float(_)) =>
             {
@@ -3069,6 +3087,12 @@ impl Checker<'_> {
         };
         let mut typed = Vec::new();
         for item in items {
+            if let ExprKind::Spread(inner) = &item.kind {
+                let list = Ty::list(elem.clone());
+                let t = self.expr(inner, Some(&list));
+                self.expect(inner, &t, &list);
+                continue;
+            }
             let t = self.expr(item, Some(&elem));
             if !declared && matches!(self.subst.shallow(&elem), Ty::Var(_)) {
                 self.subst.unify(&elem, &t);

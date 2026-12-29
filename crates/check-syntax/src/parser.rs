@@ -325,7 +325,11 @@ impl<'a> Parser<'a> {
         let start = self.span();
         if *self.peek() == Tok::Eof {
             let value = self.expr_node(start, ExprKind::Record(Vec::new()));
-            return DataFile { namespace, value };
+            return DataFile {
+                namespace,
+                component: None,
+                value,
+            };
         }
         let value = match self.data_value() {
             Ok(value) => value,
@@ -336,7 +340,11 @@ impl<'a> Parser<'a> {
             self.diags
                 .push(Diagnostic::error(Code::unexpected_token, self.span()));
         }
-        DataFile { namespace, value }
+        DataFile {
+            namespace,
+            component: None,
+            value,
+        }
     }
 
     /// A field list without its outer `( )` is a record literal; anything else is one expression.

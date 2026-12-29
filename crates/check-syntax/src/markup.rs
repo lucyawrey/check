@@ -1,4 +1,4 @@
-use crate::ast::{Arg, DataFile, Expr, ExprKind, NodeId, StrSeg};
+use crate::ast::{Arg, ClassDecl, DataFile, Expr, ExprKind, NodeId, Stmt, StrSeg, TypeExpr};
 use crate::diag::{Code, Diagnostic, Span};
 use crate::{lexer, parser};
 
@@ -16,10 +16,12 @@ pub fn parse_markup(
         base,
         pure,
         pos: 0,
+        params: Vec::new(),
         next_id,
         diags,
     };
     let namespace = m.namespace();
+    let component = m.script();
     let start = m.pos;
     let content = m.content(None);
     let span = m.span(start, m.pos);
@@ -30,12 +32,19 @@ pub fn parse_markup(
         m.error(Code::unexpected_token, field.value.span);
     }
     let mut elements = content.elements;
-    let value = match elements.len() {
+    let mut value = match elements.len() {
         0 => m.node(span, ExprKind::Record(Vec::new())),
         1 => elements.remove(0),
         _ => m.node(span, ExprKind::List(elements)),
     };
-    DataFile { namespace, value }
+    if component.is_some() {
+        m.use_params(&mut value);
+    }
+    DataFile {
+        namespace,
+        component,
+        value,
+    }
 }
 
 struct Markup<'a> {
@@ -43,6 +52,7 @@ struct Markup<'a> {
     base: usize,
     pure: bool,
     pos: usize,
+    params: Vec<(String, bool)>,
     next_id: &'a mut NodeId,
     diags: &'a mut Vec<Diagnostic>,
 }
@@ -57,6 +67,25 @@ struct Content {
 enum Item {
     Element(Expr),
     Field(Arg),
+}
+
+const SCRIPT: &str = "<Script>";
+const SCRIPT_END: &str = "</Script>";
+
+fn only_fields(class: &ClassDecl) -> bool {
+    let members = &class.members;
+    class.interfaces.len() == 1
+        && !class.is_shared
+        && !class.is_private
+        && class.type_params.is_empty()
+        && class.init.is_none()
+        && members.methods.is_empty()
+        && members.statics.is_empty()
+        && members.consts.is_empty()
+        && class
+            .fields
+            .iter()
+            .all(|f| !f.is_var && !f.is_rest && !f.is_shared && !f.is_private)
 }
 
 fn is_name_start(c: u8) -> bool {
@@ -138,6 +167,92 @@ impl Markup<'_> {
         parser::parse_namespace(tokens, src, self.base + start, self.next_id, self.diags)
     }
 
+    fn script(&mut self) -> Option<ClassDecl> {
+        self.skip_space_and_comments();
+        let open = self.pos;
+        if self.pure || !self.rest().starts_with(SCRIPT) {
+            return None;
+        }
+        self.pos += SCRIPT.len();
+        let start = self.pos;
+        let Some(end) = self.code_end(&[SCRIPT_END]) else {
+            self.error(Code::unclosed_tag, self.span(open, start));
+            self.pos = self.src.len();
+            return None;
+        };
+        let tokens = self.tokens(start, end);
+        let src = &self.src[start..end];
+        let mut file =
+            parser::parse_program(tokens, src, self.base + start, self.next_id, self.diags);
+        self.pos = end + SCRIPT_END.len();
+        match (file.stmts.pop(), file.stmts.is_empty()) {
+            (Some(Stmt::Class(class)), true)
+                if file.namespace.is_none() && file.imports.is_empty() && only_fields(&class) =>
+            {
+                let is_list =
+                    |t: &TypeExpr| matches!(t, TypeExpr::Generic(name, ..) if name == "List");
+                self.params = class
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.ty.as_ref().is_some_and(is_list)))
+                    .collect();
+                Some(class)
+            }
+            _ => {
+                self.error(Code::bad_component, self.span(open, self.pos));
+                None
+            }
+        }
+    }
+
+    fn list_param(&self, e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Name(n) if self.params.iter().any(|(p, is_list)| p == n && *is_list))
+    }
+
+    fn use_param(&mut self, e: Expr) -> Expr {
+        match e.kind {
+            ExprKind::Name(name) if self.params.iter().any(|(p, _)| *p == name) => {
+                let this = self.node(e.span, ExprKind::This);
+                self.node(e.span, ExprKind::Field(Box::new(this), name))
+            }
+            ExprKind::Name(_) => e,
+            _ => {
+                self.error(Code::code_in_component, e.span);
+                e
+            }
+        }
+    }
+
+    fn use_params(&mut self, e: &mut Expr) {
+        let in_braces = match &mut e.kind {
+            ExprKind::Block(stmts) => match stmts.as_mut_slice() {
+                [Stmt::Expr(inner)] => Some(inner.clone()),
+                _ => Some(e.clone()),
+            },
+            ExprKind::Str(segs) => match segs.as_slice() {
+                [StrSeg::Expr(inner)] => Some(inner.clone()),
+                _ => {
+                    if segs.iter().any(|s| matches!(s, StrSeg::Expr(_))) {
+                        self.error(Code::code_in_component, e.span);
+                    }
+                    None
+                }
+            },
+            ExprKind::List(items) | ExprKind::FieldTag(items) => {
+                items.iter_mut().for_each(|x| self.use_params(x));
+                None
+            }
+            ExprKind::Call(_, args) | ExprKind::Method(_, _, args) | ExprKind::Record(args) => {
+                args.iter_mut().for_each(|a| self.use_params(&mut a.value));
+                None
+            }
+            _ => None,
+        };
+        if let Some(inner) = in_braces {
+            *e = self.use_param(inner);
+        }
+    }
+
     /// Where the code starting at `self.pos` ends: at the first `stop` outside brackets,
     /// strings and comments, or `None` at the end of the file.
     fn code_end(&self, stop: &[&str]) -> Option<usize> {
@@ -215,6 +330,13 @@ impl Markup<'_> {
             }
             if c == b'{' && !self.pure {
                 if let Some(expr) = self.interpolation() {
+                    if self.list_param(&expr) {
+                        let list = self.use_param(expr);
+                        let span = self.span(at, self.pos);
+                        let spread = self.node(span, ExprKind::Spread(Box::new(list)));
+                        content.elements.push(spread);
+                        continue;
+                    }
                     text_start.get_or_insert(at);
                     text_end = self.pos;
                     segs.push(StrSeg::Expr(expr));

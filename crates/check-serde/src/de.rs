@@ -75,7 +75,9 @@ impl<'de> de::Deserializer<'de> for ValueDe {
                 ..
             } => visitor.visit_map(MapDe::fields(names, fields)),
             Data::Named { fields, .. } => visitor.visit_seq(SeqDe::new(fields)),
-            Data::Other => Err(de::Error::custom(Text::con_value_unsupported.get())),
+            Data::Param(_) | Data::Other => {
+                Err(de::Error::custom(Text::con_value_unsupported.get()))
+            }
         }
     }
 

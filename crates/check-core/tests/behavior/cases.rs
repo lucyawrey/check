@@ -1947,6 +1947,23 @@ fn a_cmlx_file_computes_its_values_from_its_unit() {
 }
 
 #[test]
+fn a_program_makes_a_component_like_any_class() {
+    let code = (
+        "ui/ui.check",
+        "interface Element {}\nclass Text(text: String): Element\nclass Box(children: Element[]): Element",
+    );
+    let row = (
+        "ui/Row.cmlx",
+        "<Script>class Row: Element {\n  let title: String\n  let children: Element[] = []\n}</Script>\n<Box><Text>{title}</Text>{children}</Box>",
+    );
+    let main = (
+        "main.check",
+        "import \"ui/\"\nlet row = Row(title = \"hi\")\nprint(row.title)",
+    );
+    assert_eq!(files_output(&[main, code, row]), "hi");
+}
+
+#[test]
 fn data_values_cant_depend_on_each_other_in_a_loop() {
     let code = ("game/blocks.check", "func f() -> Int { a }");
     let a = ("game/a.conx", "b + 1");

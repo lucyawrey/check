@@ -2,6 +2,7 @@ use check_syntax::ast::{Arg, Expr, ExprKind, StrSeg, UnOp};
 use check_syntax::diag::{Code, Diagnostic};
 
 /// A value from a `.con` file, from the checker's `Value` or straight from the parse tree.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Data {
     Int(i64),
     Float(f64),
@@ -21,6 +22,7 @@ pub enum Data {
         field_names: Option<Vec<String>>,
         fields: Vec<Data>,
     },
+    Param(String),
     /// A value a `.con` file can't hold, which the checker already refuses.
     Other,
 }
@@ -61,6 +63,7 @@ impl From<check_core::value::Value> for Data {
             }
             Value::Variant(r) => named(&r, Some(r.name.to_string()), true),
             Value::Cell(v) => v.borrow().clone().into(),
+            Value::Param(name) => Data::Param(name.to_string()),
             _ => Data::Other,
         }
     }
@@ -166,7 +169,7 @@ fn is_path(e: &Expr) -> bool {
 
 /// `Panel` for `ui.Panel`, as a serde enum names its variants.
 #[cfg(feature = "check")]
-fn short_name(name: &str) -> String {
+pub(crate) fn short_name(name: &str) -> String {
     name.rsplit('.').next().unwrap_or(name).to_string()
 }
 

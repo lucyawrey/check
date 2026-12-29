@@ -273,6 +273,24 @@ pub fn check_data(
     text: &str,
     expected_type: &str,
 ) -> Result<(value::Value, Option<String>), Report> {
+    let read = check_data_and_components(files, schema, name, path, text, expected_type)?;
+    Ok((read.value, read.class))
+}
+
+pub struct CheckedData {
+    pub value: value::Value,
+    pub class: Option<String>,
+    pub components: Vec<(String, value::Value)>,
+}
+
+pub fn check_data_and_components(
+    files: &dyn Files,
+    schema: &str,
+    name: &str,
+    path: &str,
+    text: &str,
+    expected_type: &str,
+) -> Result<CheckedData, Report> {
     let (loaded, id, is_call) = modules::load_data(files, schema, name, path, text, expected_type);
     let Checked {
         program,
@@ -294,13 +312,19 @@ pub fn check_data(
         Some(checker::Resolved::Construct(class)) if is_call => Some(class.clone()),
         _ => None,
     };
-    let value = interp::eval_data(&program, &library, &info, id).map_err(|p| Report {
+    let read = interp::eval_data(&program, &library, &info, id).and_then(|value| {
+        Ok(CheckedData {
+            value,
+            class,
+            components: interp::component_bodies(&program, &library, &info)?,
+        })
+    });
+    read.map_err(|p| Report {
         outcome: Outcome::Panicked(p.code),
         panic_text: Some(panic_text(&p, &sources)),
         diagnostics,
         sources,
-    })?;
-    Ok((value, class))
+    })
 }
 
 fn one_file(path: &str, src: &str) -> MemFiles {

@@ -12,6 +12,9 @@
 - `unclosed_tag` a markup tag with no `>` or no closing tag
 - `mismatched_closing_tag` a closing tag whose name isn't the tag it closes (`<Panel></Button>`)
 - `mixed_text_and_children` a markup element holding both text and child elements
+- `bad_component` a component file (a `.cmlx` file starting with `<Script>`) whose script isn't one class named like the file, with one interface and only plain fields
+- `code_in_component` something other than a literal or one of the component's parameters in a component's markup or defaults (`{count + 1}`, `{title}: on`)
+- `component_not_data` a component file read as a value
 - `trailing_separator` a `,` or `;` at a line end or before `]`, `)` or `}`
 - `foreign_operator` an operator from another language (`%`, `&&`, `||`, `!`)
 - `assignment_in_condition` `=` in a condition

@@ -265,6 +265,41 @@ pub fn eval_data(
     Ok(interp.const_values.remove(name.unwrap()).unwrap())
 }
 
+pub fn component_bodies(
+    program: &[Stmt],
+    library: &[Stmt],
+    info: &Info,
+) -> Result<Vec<(String, Value)>, Panic> {
+    let (mut input, mut output) = (std::io::empty(), std::io::sink());
+    let (mut interp, _) = declared(program, library, info, 0, &mut input, &mut output);
+    let mut bodies = Vec::new();
+    for stmt in program {
+        let Stmt::Class(class) = stmt else { continue };
+        let Some(body) = class.component_body() else {
+            continue;
+        };
+        let params = class
+            .fields
+            .iter()
+            .map(|f| Value::Param(f.name.as_str().into()))
+            .collect();
+        let value = interp
+            .build_object(&class.name, class, params, class.span)
+            .and_then(|this| {
+                interp.run_decl(
+                    &Rc::new(body.clone()),
+                    Vec::new(),
+                    Some(this),
+                    body.span,
+                    &[],
+                )
+            })
+            .map_err(|flow| const_panic(flow).expect("a component's body only stops or panics"))?;
+        bodies.push((class.name.clone(), value.0));
+    }
+    Ok(bodies)
+}
+
 /// An interpreter with the program's declarations added and its consts and data values built.
 fn start<'a>(
     program: &[Stmt],
@@ -1715,7 +1750,12 @@ impl Interpreter<'_> {
             ExprKind::List(items) | ExprKind::FieldTag(items) => {
                 let mut values = Vec::with_capacity(items.len());
                 for item in items {
-                    values.push(self.expr(item)?);
+                    match (&item.kind, self.expr(item)?) {
+                        (ExprKind::Spread(_), Value::List(inner)) => {
+                            values.extend(inner.iter().cloned());
+                        }
+                        (_, value) => values.push(value),
+                    }
                 }
                 Ok(Value::List(Rc::new(values)))
             }
