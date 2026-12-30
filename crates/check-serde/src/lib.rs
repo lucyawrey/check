@@ -7,7 +7,7 @@ use check_syntax::diag::{Code, Diagnostic, Severity, Sources};
 use check_syntax::parser;
 use serde::de::DeserializeOwned;
 
-use data::Data;
+pub use data::Data;
 pub use de::Error as ValueError;
 
 pub enum Error {
@@ -47,7 +47,7 @@ impl fmt::Debug for Error {
 
 impl std::error::Error for Error {}
 
-fn deserialize<T: DeserializeOwned>(data: Data) -> Result<T, Error> {
+pub fn from_data<T: DeserializeOwned>(data: Data) -> Result<T, Error> {
     T::deserialize(de::ValueDe(data)).map_err(Error::Value)
 }
 
@@ -76,12 +76,37 @@ pub fn from_str_with_class<T: DeserializeOwned>(
     expected_type: &str,
 ) -> Result<(T, Option<String>), Error> {
     let (value, class) = check_core::check_data(files, schema, name, path, text, expected_type)
-        .map_err(|r| Error::Check {
-            diagnostics: r.diagnostics,
-            sources: r.sources,
-            panic_text: r.panic_text,
-        })?;
-    Ok((deserialize(value.into())?, class))
+        .map_err(report_error)?;
+    Ok((from_data(value.into())?, class))
+}
+
+#[cfg(feature = "check")]
+fn report_error(r: check_core::Report) -> Error {
+    Error::Check {
+        diagnostics: r.diagnostics,
+        sources: r.sources,
+        panic_text: r.panic_text,
+    }
+}
+
+#[cfg(feature = "check")]
+pub fn data_and_components(
+    files: &dyn check_core::Files,
+    schema: &str,
+    name: &str,
+    path: &str,
+    text: &str,
+    expected_type: &str,
+) -> Result<(Data, std::collections::HashMap<String, Data>), Error> {
+    let read =
+        check_core::check_data_and_components(files, schema, name, path, text, expected_type)
+            .map_err(report_error)?;
+    let components = read
+        .components
+        .into_iter()
+        .map(|(name, body)| (data::short_name(&name), body.into()))
+        .collect();
+    Ok((read.value.into(), components))
 }
 
 /// Reads a `.con` or `.cml` file into `T` without a Check class: no defaults, `init` or type
@@ -107,5 +132,5 @@ pub fn from_str_unchecked<T: DeserializeOwned>(path: &str, text: &str) -> Result
             panic_text: None,
         });
     }
-    deserialize(data)
+    from_data(data)
 }

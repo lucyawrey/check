@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use crate::ast::{DataDecl, DataFile, Expr, ExprKind, File, NodeId, Stmt, StrSeg, TypeExpr};
+use crate::ast::{
+    COMPONENT_BODY, ClassDecl, DataDecl, DataFile, Expr, ExprKind, File, FuncDecl, NodeId, Stmt,
+    StrSeg, TypeExpr,
+};
 use crate::diag::{Code, Diagnostic, Edit, Sources, Span};
 use crate::resolve::{SourceFile, resolve};
 use crate::{json, lexer, parser};
@@ -227,6 +230,7 @@ pub fn load_data(
         ) {
             Some(value) => DataFile {
                 namespace: None,
+                component: None,
                 value,
             },
             None => return (loader.finish(), 0, false),
@@ -234,6 +238,9 @@ pub fn load_data(
     } else {
         loader.parse_data(path, text)
     };
+    if data.component.is_some() {
+        loader.error(Code::component_not_data, data.value.span, None);
+    }
     let id = data.value.id;
     let is_call = matches!(data.value.kind, ExprKind::Call(..) | ExprKind::Method(..));
     let is_pure = match data_file_name(path) {
@@ -418,6 +425,22 @@ impl<'a> Loader<'a> {
     fn parse_data(&mut self, path: &str, text: &str) -> DataFile {
         let base = self.sources.add(path, text);
         parser::parse_data_file(path, text, base, &mut self.next_id, &mut self.diags)
+    }
+
+    fn with_body(&mut self, mut class: ClassDecl, body: Expr) -> ClassDecl {
+        self.next_id += 1;
+        class.members.methods.push(FuncDecl {
+            id: self.next_id,
+            name: format!("{}.{COMPONENT_BODY}", class.name),
+            span: body.span,
+            type_params: Vec::new(),
+            params: Vec::new(),
+            ret: class.interfaces.first().cloned(),
+            body: Some(body),
+            is_private: true,
+            is_test: false,
+        });
+        class
     }
 
     fn push(&mut self, unit: usize, namespace: String, stmts: Vec<Stmt>) {
@@ -632,16 +655,24 @@ impl<'a> Loader<'a> {
             if !is_name(stem) {
                 self.error(Code::bad_data_name, data.value.span, None);
             }
-            let decl = DataDecl {
-                name: stem.to_string(),
-                span: data.value.span,
-                ty: None,
-                value: data.value,
-                is_pure,
-                is_json: false,
-                is_private: false,
+            let stmt = match data.component {
+                Some(class) => {
+                    if class.name != stem || stem.starts_with(|c: char| c.is_ascii_lowercase()) {
+                        self.error(Code::bad_component, class.span, None);
+                    }
+                    Stmt::Class(self.with_body(class, data.value))
+                }
+                None => Stmt::Data(DataDecl {
+                    name: stem.to_string(),
+                    span: data.value.span,
+                    ty: None,
+                    value: data.value,
+                    is_pure,
+                    is_json: false,
+                    is_private: false,
+                }),
             };
-            (data.namespace, vec![Stmt::Data(decl)])
+            (data.namespace, vec![stmt])
         } else {
             let mut diags = Vec::new();
             let file = self.parse_into(path, &text, &mut diags);

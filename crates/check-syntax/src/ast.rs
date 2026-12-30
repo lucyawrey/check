@@ -145,7 +145,17 @@ pub struct DataDecl {
 
 pub struct DataFile {
     pub namespace: Option<(String, Span)>,
+    pub component: Option<ClassDecl>,
     pub value: Expr,
+}
+
+pub const COMPONENT_BODY: &str = "<body>";
+
+impl ClassDecl {
+    pub fn component_body(&self) -> Option<&FuncDecl> {
+        let is_body = |m: &&FuncDecl| m.name.ends_with(COMPONENT_BODY);
+        self.members.methods.iter().find(is_body)
+    }
 }
 
 pub struct File {
