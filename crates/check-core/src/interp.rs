@@ -270,6 +270,10 @@ pub fn component_bodies(
     library: &[Stmt],
     info: &Info,
 ) -> Result<Vec<(String, Value)>, Panic> {
+    let has_body = |s: &Stmt| matches!(s, Stmt::Class(c) if c.component_body().is_some());
+    if !program.iter().any(has_body) {
+        return Ok(Vec::new());
+    }
     let (mut input, mut output) = (std::io::empty(), std::io::sink());
     let (mut interp, _) = declared(program, library, info, 0, &mut input, &mut output);
     let mut bodies = Vec::new();

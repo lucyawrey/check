@@ -28,6 +28,16 @@ class Tabs: Element {
   let pages: Element[] = []
 }
 
+class Names: Element {
+  let names: Map<String, String> = [=]
+}
+
+class Checked: Element {
+  let size: Float
+  let inside: Element[] = []
+  init { if this.size < 0.0 { panic(\"negative\") } }
+}
+
 func double(n: Int) -> Int { n * 2 }
 ";
 
@@ -181,11 +191,55 @@ fn a_component_holds_only_fixed_values_and_parameters() {
         "<Text text=\"{t}!\"/>",
         "<Box width=Px(double(2))/>",
         "<Box><Text text=[t][0]/></Box>",
+        "<Names names=[\"a\" = \"{t}{t}\"]/>",
+        "<Names names=[\"a\" = \"{double(2)}\"]/>",
     ] {
         refused("A", &component(one, body), "code_in_component");
     }
-    let computed = "class A: Element { let n: Int = double(2) }";
-    refused("A", &component(computed, "<Box/>"), "code_in_component");
+    for default in ["Int = double(2)", "String = \"{double(2)}\""] {
+        let computed = format!("class A: Element {{ let n: {default} }}");
+        refused("A", &component(&computed, "<Box/>"), "code_in_component");
+    }
+}
+
+#[test]
+fn a_parameter_cant_reach_a_class_with_an_init() {
+    let script = "class A: Element { let n: Float\n let t: String = \"\" }";
+    for body in [
+        "<Checked size={n}/>",
+        "<Box><Checked size=1.0><inside><Text>{t}</Text></inside></Checked></Box>",
+    ] {
+        refused("A", &component(script, body), "code_in_component");
+    }
+    let fixed = component(script, "<Box><Checked size=1.0/><Text>{t}</Text></Box>");
+    assert!(read(&[("A", &fixed)], "<Box/>").is_ok());
+}
+
+#[test]
+fn a_parameter_works_as_a_map_value() {
+    let text = component(
+        "class A: Element { let t: String }",
+        "<Names names=[\"a\" = {t}]/>",
+    );
+    let (_, components) = read(&[("A", &text)], "<Box/>").unwrap();
+    let Data::Map(entries) = field(&components["A"], "names") else {
+        panic!("{components:?}")
+    };
+    assert_eq!(entries[0].1, param("t"));
+}
+
+#[test]
+fn a_component_has_one_outermost_tag() {
+    let script = "class A: Element { let inside: Element[] = [] }";
+    for body in ["", "<Box/><Box/>", "{inside}"] {
+        refused("A", &component(script, body), "bad_component");
+    }
+}
+
+#[test]
+fn a_components_name_starts_with_a_capital() {
+    let text = component("class row: Element { let t: String }", "<Box/>");
+    refused("row", &text, "bad_component");
 }
 
 #[test]

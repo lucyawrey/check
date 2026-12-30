@@ -21,7 +21,7 @@ pub fn parse_markup(
         diags,
     };
     let namespace = m.namespace();
-    let component = m.script();
+    let mut component = m.script();
     let start = m.pos;
     let content = m.content(None);
     let span = m.span(start, m.pos);
@@ -38,6 +38,14 @@ pub fn parse_markup(
         _ => m.node(span, ExprKind::List(elements)),
     };
     if component.is_some() {
+        if matches!(
+            value.kind,
+            ExprKind::Record(_) | ExprKind::List(_) | ExprKind::Spread(_)
+        ) {
+            m.error(Code::bad_component, span);
+            component = None;
+            value = m.node(span, ExprKind::Record(Vec::new()));
+        }
         m.use_params(&mut value);
     }
     DataFile {
@@ -240,6 +248,10 @@ impl Markup<'_> {
             },
             ExprKind::List(items) | ExprKind::FieldTag(items) => {
                 items.iter_mut().for_each(|x| self.use_params(x));
+                None
+            }
+            ExprKind::Map(entries) => {
+                entries.iter_mut().for_each(|(_, v)| self.use_params(v));
                 None
             }
             ExprKind::Call(_, args) | ExprKind::Method(_, _, args) | ExprKind::Record(args) => {

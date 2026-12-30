@@ -629,11 +629,23 @@ impl Checker<'_> {
             };
             let defaults = class.fields.iter().filter_map(|f| f.default.as_ref());
             for value in defaults.chain(&body.body) {
-                if let Some(bad) = self.non_literal(value) {
+                let bad = self
+                    .non_literal(value)
+                    .or_else(|| self.param_reaching_init(value));
+                if let Some(bad) = bad {
                     self.error(Code::code_in_component, bad.span);
                 }
             }
         }
+    }
+
+    fn param_reaching_init<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        let made_with_init = find_expr(e, &mut |x, _| {
+            matches!(self.info.resolved.get(&x.id), Some(Resolved::Construct(class))
+                if self.funcs.contains_key(&format!("{class}.init")))
+                && find_expr(x, &mut |y, _| matches!(y.kind, ExprKind::This)).is_some()
+        })?;
+        find_expr(made_with_init, &mut |x, _| matches!(x.kind, ExprKind::This))
     }
 
     fn record_signatures(&mut self) {
@@ -1180,7 +1192,7 @@ impl Checker<'_> {
         let args = |args: &'e [Arg]| args.iter().find_map(|a| self.non_literal(&a.value));
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => None,
-            ExprKind::Str(_) => None,
+            ExprKind::Str(segs) if segs.iter().all(|s| !matches!(s, StrSeg::Expr(_))) => None,
             ExprKind::Spread(x) => self.non_literal(x),
             ExprKind::Field(x, _) if matches!(x.kind, ExprKind::This) => None,
             ExprKind::Unary(UnOp::Neg, x)

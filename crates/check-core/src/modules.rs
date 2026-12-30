@@ -657,7 +657,7 @@ impl<'a> Loader<'a> {
             }
             let stmt = match data.component {
                 Some(class) => {
-                    if class.name != stem {
+                    if class.name != stem || stem.starts_with(|c: char| c.is_ascii_lowercase()) {
                         self.error(Code::bad_component, class.span, None);
                     }
                     Stmt::Class(self.with_body(class, data.value))
